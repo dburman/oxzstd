@@ -20,9 +20,16 @@ pub(crate) struct SeqStore {
     /// `nlits` literals, then room.
     lits: Vec<u8>,
     nlits: usize,
-    /// `nseqs` sequences, then room.
-    seqs: Vec<Seq>,
+    /// `nseqs` sequences, coded as they're recorded, then room. Coding one costs the
+    /// finder little: its loops mostly wait on memory.
+    seqs: Vec<Coded>,
     nseqs: usize,
+    /// The optimal parser's sequences, recorded uncoded and coded into `seqs` once the block
+    /// is parsed: it has no waits for the coding to hide in, and coding inside it slowed it
+    /// down. Only sized when that parser runs.
+    raw: Vec<Seq>,
+    /// Whether this block's sequences are in `raw`.
+    is_raw: bool,
 }
 
 impl SeqStore {
@@ -32,11 +39,40 @@ impl SeqStore {
     pub(crate) fn prepare(&mut self, len: usize) {
         self.nlits = 0;
         self.nseqs = 0;
+        self.is_raw = false;
         if self.lits.len() < len + 16 {
             self.lits.resize(len + 16, 0);
         }
         if self.seqs.len() < len / 3 + 1 {
-            self.seqs.resize(len / 3 + 1, Seq::default());
+            // Each entry used is overwritten first; any valid sequence will do to fill.
+            let filler = Coded::new(&Seq {
+                lit_len: 0,
+                match_len: 3,
+                off_value: 1,
+            });
+            self.seqs.resize(len / 3 + 1, filler);
+        }
+    }
+
+    /// Has this block's sequences recorded uncoded with [`push_raw_seq`](Self::push_raw_seq),
+    /// with room for a block of `len` bytes; [`code_raw`](Self::code_raw) codes them.
+    pub(crate) fn prepare_raw(&mut self, len: usize) {
+        debug_assert_eq!(self.nseqs, 0);
+        self.is_raw = true;
+        if self.raw.len() < len / 3 + 1 {
+            self.raw.resize(len / 3 + 1, Seq::default());
+        }
+    }
+
+    /// Codes the sequences recorded uncoded, if they were, into those [`seqs`](Self::seqs)
+    /// gives.
+    pub(crate) fn code_raw(&mut self) {
+        if self.is_raw {
+            let n = self.nseqs;
+            for (c, s) in self.seqs[..n].iter_mut().zip(&self.raw[..n]) {
+                *c = Coded::new(s);
+            }
+            self.is_raw = false;
         }
     }
 
@@ -45,14 +81,24 @@ impl SeqStore {
         &self.lits[..self.nlits]
     }
 
-    /// The sequences so far.
-    pub(crate) fn seqs(&self) -> &[Seq] {
+    /// The sequences so far, coded.
+    pub(crate) fn seqs(&self) -> &[Coded] {
+        debug_assert!(!self.is_raw, "sequences recorded uncoded weren't coded");
         &self.seqs[..self.nseqs]
     }
 
     #[inline(always)]
     pub(crate) fn push_seq(&mut self, seq: Seq) {
-        self.seqs[self.nseqs] = seq;
+        debug_assert!(!self.is_raw);
+        self.seqs[self.nseqs] = Coded::new(&seq);
+        self.nseqs += 1;
+    }
+
+    /// Records `seq` uncoded, after [`prepare_raw`](Self::prepare_raw).
+    #[inline(always)]
+    pub(crate) fn push_raw_seq(&mut self, seq: Seq) {
+        debug_assert!(self.is_raw);
+        self.raw[self.nseqs] = seq;
         self.nseqs += 1;
     }
 
@@ -71,6 +117,42 @@ impl SeqStore {
             _ => self.lits[at..at + len].copy_from_slice(&src[from..to]),
         }
         self.nlits += len;
+    }
+}
+
+/// A sequence as the encoding loop takes it: its three codes, and its extra bits already put
+/// together, in the order they're written (literal length, match length, offset).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Coded {
+    pub(crate) extra: u64,
+    /// How many extra bits there are, and how many of them are the lengths'.
+    pub(crate) bits: u8,
+    pub(crate) lengths: u8,
+    pub(crate) ll: u8,
+    pub(crate) of: u8,
+    pub(crate) ml: u8,
+}
+
+impl Coded {
+    #[inline(always)]
+    pub(crate) fn new(s: &Seq) -> Self {
+        let (ll, ll_bits) = ll_code_bits(s.lit_len);
+        let (ml, ml_bits) = ml_code_bits(s.match_len);
+        let of = of_code(s.off_value);
+        let low = |value: u32, bits: u8| u64::from(value & ((1 << bits) - 1));
+        // At most 16 + 16 + 31 bits.
+        let lengths = ll_bits + ml_bits;
+        let extra = low(s.lit_len, ll_bits)
+            | low(s.match_len - 3, ml_bits) << ll_bits
+            | low(s.off_value, of) << lengths;
+        Self {
+            extra,
+            bits: lengths + of,
+            lengths,
+            ll,
+            of,
+            ml,
+        }
     }
 }
 

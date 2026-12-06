@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
-use super::seq::{Seq, SeqStore, ll_code_bits, ml_code_bits, of_code};
+use super::seq::{Coded, SeqStore};
 use crate::bitwriter::BitWriter;
 use crate::fse;
 use crate::fse_enc::{self, EncodeTable, Norm, TableView};
@@ -312,20 +312,9 @@ fn choose(
     }
 }
 
-/// Buffers the sequences section needs, kept from block to block.
-#[derive(Debug, Default)]
-pub(crate) struct Scratch {
-    coded: Vec<Coded>,
-}
-
-/// Writes the sequences section for `seqs`, updating the tables in `entropy`.
-pub(crate) fn sequences(
-    seqs: &[Seq],
-    entropy: &mut Entropy,
-    scratch: &mut Scratch,
-    out: &mut Vec<u8>,
-) {
-    let n = seqs.len();
+/// Writes the sequences section for `coded`, updating the tables in `entropy`.
+pub(crate) fn sequences(coded: &[Coded], entropy: &mut Entropy, out: &mut Vec<u8>) {
+    let n = coded.len();
     if n < 128 {
         out.push(n as u8);
     } else if n < 0x7F00 {
@@ -338,8 +327,7 @@ pub(crate) fn sequences(
     if n == 0 {
         return;
     }
-    let coded = &mut scratch.coded;
-    let (ll_counts, of_counts, ml_counts) = code_and_count(seqs, coded);
+    let (ll_counts, of_counts, ml_counts) = count_codes(coded);
     let ll = choose(&ll_counts, n, (&fse::LL_DEFAULT, 6), 9, entropy.ll.as_ref());
     let of = choose(&of_counts, n, (&fse::OF_DEFAULT, 5), 8, entropy.of.as_ref());
     let ml = choose(&ml_counts, n, (&fse::ML_DEFAULT, 6), 9, entropy.ml.as_ref());
@@ -371,46 +359,10 @@ pub(crate) fn sequences(
     entropy.ml = Some(ml.prior);
 }
 
-/// A sequence as the encoding loop takes it: its three codes, and its extra bits already put
-/// together, in the order they're written (literal length, match length, offset).
-#[derive(Clone, Copy, Debug)]
-struct Coded {
-    extra: u64,
-    /// How many extra bits there are, and how many of them are the lengths'.
-    bits: u8,
-    lengths: u8,
-    ll: u8,
-    of: u8,
-    ml: u8,
-}
-
-impl Coded {
-    #[inline(always)]
-    fn new(s: &Seq) -> Self {
-        let (ll, ll_bits) = ll_code_bits(s.lit_len);
-        let (ml, ml_bits) = ml_code_bits(s.match_len);
-        let of = of_code(s.off_value);
-        let low = |value: u32, bits: u8| u64::from(value & ((1 << bits) - 1));
-        // At most 16 + 16 + 31 bits.
-        let lengths = ll_bits + ml_bits;
-        let extra = low(s.lit_len, ll_bits)
-            | low(s.match_len - 3, ml_bits) << ll_bits
-            | low(s.off_value, of) << lengths;
-        Self {
-            extra,
-            bits: lengths + of,
-            lengths,
-            ll,
-            of,
-            ml,
-        }
-    }
-}
-
-/// Codes `seqs` into `coded`, and counts how often each literal-length, offset and
-/// match-length code occurs, in one pass. The counts go into four sets of tables in turn, so
-/// that a run of one code doesn't make each increment wait on the one before it.
-fn code_and_count(seqs: &[Seq], coded: &mut Vec<Coded>) -> ([u32; 36], [u32; 32], [u32; 53]) {
+/// How often each literal-length, offset and match-length code occurs in `coded`. Counted
+/// into four sets of tables in turn, so that a run of one code doesn't make each increment
+/// wait on the one before it.
+fn count_codes(coded: &[Coded]) -> ([u32; 36], [u32; 32], [u32; 53]) {
     // Each set: literal lengths at 0, offsets at 64, match lengths at 128. The masks only say
     // what's already so (the codes are in range), and spare the bounds checks.
     let mut sets = [[0u32; 192]; 4];
@@ -420,26 +372,13 @@ fn code_and_count(seqs: &[Seq], coded: &mut Vec<Coded>) -> ([u32; 36], [u32; 32]
         t[64 + (c.of as usize & 63)] += 1;
         t[128 + (c.ml as usize & 63)] += 1;
     };
-    // Grown only, and filled only when it grows: each entry used is overwritten below, and
-    // any valid sequence will do to fill.
-    if coded.len() < seqs.len() {
-        let filler = Coded::new(&Seq {
-            lit_len: 0,
-            match_len: 3,
-            off_value: 1,
-        });
-        coded.resize(seqs.len(), filler);
-    }
-    let (quads, rest) = seqs.as_chunks::<4>();
-    let (out_quads, out_rest) = coded[..seqs.len()].as_chunks_mut::<4>();
-    for (q, out) in quads.iter().zip(out_quads) {
-        for (set, (s, c)) in q.iter().zip(out).enumerate() {
-            *c = Coded::new(s);
+    let (quads, rest) = coded.as_chunks::<4>();
+    for q in quads {
+        for (set, c) in q.iter().enumerate() {
             add(set, c);
         }
     }
-    for (s, c) in rest.iter().zip(out_rest) {
-        *c = Coded::new(s);
+    for c in rest {
         add(0, c);
     }
     let total = |at: usize, i: usize| sets.iter().map(|t| t[at + i]).sum::<u32>();
@@ -492,7 +431,6 @@ pub(crate) fn body(
     store: &SeqStore,
     entropy: &Entropy,
     raw_literals: bool,
-    scratch: &mut Scratch,
     out: &mut Vec<u8>,
 ) -> Entropy {
     let mut next = entropy.clone();
@@ -501,6 +439,6 @@ pub(crate) fn body(
     } else {
         literals(store.lits(), store.seqs().len(), &mut next, out);
     }
-    sequences(store.seqs(), &mut next, scratch, out);
+    sequences(store.seqs(), &mut next, out);
     next
 }

@@ -885,9 +885,11 @@ impl<const MLS: u32> MatchFinder for Optimal<MLS> {
             let mut scratch_reps = *reps;
             let mut scratch = SeqStore::default();
             scratch.prepare(block.len());
+            scratch.prepare_raw(block.len());
             self.parse(src, block.clone(), &mut scratch_reps, &mut scratch);
             self.bt.reset();
         }
+        store.prepare_raw(block.len());
         self.parse(src, block, reps, store);
     }
 }

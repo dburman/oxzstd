@@ -134,7 +134,8 @@ pub(crate) fn emit(
 
 /// Records literals `src[anchor..start]` and a match of `len` bytes coded as `off_value` (a
 /// repeat code or an offset + 3), if the bytes really match there; returns whether they did
-/// (a parser that tracks the repeat offsets itself can't make a wrong match this way).
+/// (a parser that tracks the repeat offsets itself can't make a wrong match this way). For the
+/// optimal parser: the sequence is recorded uncoded, after [`SeqStore::prepare_raw`].
 pub(crate) fn emit_coded(
     src: &[u8],
     anchor: usize,
@@ -153,7 +154,7 @@ pub(crate) fn emit_coded(
     if valid {
         reps.apply(off_value, lit_len);
         store.push_lits(src, anchor, start);
-        store.push_seq(Seq {
+        store.push_raw_seq(Seq {
             lit_len,
             match_len: len as u32,
             off_value,

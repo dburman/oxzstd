@@ -11,7 +11,7 @@ mod opt;
 pub(crate) mod params;
 mod seq;
 
-use block::{Entropy, Scratch};
+use block::Entropy;
 use dfast::DoubleFast;
 use dubt::Dubt;
 use fast::Fast;
@@ -141,7 +141,6 @@ fn header_bytes(last: bool, kind: u32, size: usize) -> [u8; 3] {
 pub(crate) struct Context {
     finder: Option<(Params, Box<dyn MatchFinder>)>,
     store: SeqStore,
-    scratch: Scratch,
 }
 
 impl Context {
@@ -204,6 +203,7 @@ impl Frame {
             return;
         };
         finder.find(src, range, &mut self.reps, &mut store);
+        store.code_raw();
         if data.len() > 1 && data.iter().all(|&b| b == data[0]) {
             block_header(last, 1, data.len(), out);
             out.push(data[0]);
@@ -214,13 +214,7 @@ impl Frame {
             // again if it's no smaller than the block.
             let start = out.len();
             out.extend_from_slice(&[0; 3]);
-            let next = block::body(
-                &store,
-                &self.entropy,
-                self.raw_literals,
-                &mut ctx.scratch,
-                out,
-            );
+            let next = block::body(&store, &self.entropy, self.raw_literals, out);
             let size = out.len() - start - 3;
             if size < data.len() {
                 out[start..start + 3].copy_from_slice(&header_bytes(last, 2, size));
