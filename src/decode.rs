@@ -1002,6 +1002,14 @@ fn copy_match(out: &mut [u8], op: usize, offset: usize, len: usize) {
         }
     } else if cfg!(target_arch = "aarch64") {
         copy_match_short_inline(out, op, offset, len);
+    } else if offset >= 8 {
+        // 8-byte chunks each read only bytes already in place, at least 8 back. Word lists and
+        // other short-line text are full of these offsets with short matches, often one chunk.
+        let mut d = op;
+        while d < end {
+            out.copy_within(d - offset..d - offset + 8, d);
+            d += 8;
+        }
     } else {
         copy_match_short(out, op, offset, len);
     }
@@ -1036,9 +1044,10 @@ fn copy_match_short_inline(out: &mut [u8], op: usize, offset: usize, len: usize)
     }
 }
 
-/// [`copy_match`] for an offset under 16, which repeats a pattern, everywhere but aarch64.
+/// [`copy_match`] for an offset under 8, which repeats a pattern, everywhere but aarch64.
 /// Out of line and cold, so the sequence loop is built around the long-offset copy; inputs
 /// full of short offsets (a word list) still decode faster on x86-64 than with this inlined.
+/// Offsets from 8 to 15 are copied inline, in 8-byte chunks.
 #[cold]
 #[inline(never)]
 fn copy_match_short(out: &mut [u8], op: usize, offset: usize, len: usize) {
