@@ -5,6 +5,11 @@ oxzstd against the reference C `zstd`, both single-threaded.
 **Machine:** an Apple silicon (M1-class, arm64) Mac, one core per run. **Builds:** Rust
 1.99.1, release profile (fat LTO, one codegen unit); `zstd` 1.5.7.
 
+**Version:** the Apple silicon tables were measured at 0.1.1. 0.1.2 makes the same output; it
+compresses 2 to 5% faster at levels 1 and 2 (measured on x86-64), and its faster copy of
+matches 8 to 15 bytes back is for x86-64 only. The [x86_64](#x86_64) section is measured at
+0.1.2.
+
 **Inputs:** `words` is the system word list (`/usr/share/dict/words`); the rest come from
 the test corpus (`tests/common/mod.rs`), generated from fixed seeds: `text-2m` is
 English-like text, `html-500k` HTML, `skewed-300k` three symbols with skewed frequencies,
@@ -224,92 +229,92 @@ hold the whole input and output; for the reference, `zstd FILE -o OUT` and
 
 ## x86_64
 
-The tables above are on Apple silicon. These are on an x86_64 Linux virtual machine (QEMU,
-AVX2 and BMI2), one core per run, in a Debian container. The reference is Debian's `zstd`
-1.5.7; oxzstd is built with Rust 1.99.1 for the default x86-64 target, with its own release
-profile. Same benchmark; `html-4k` and `html-16k` are the benchmark's small inputs, the size
-of most web responses. These were measured before the row search's speedups at levels 7 to
-12, and before the benchmark took the median of several rounds and gave slow speeds to three
-digits (here they're whole MB/s).
+The tables above are on Apple silicon. These are on an Intel Core i7-8850H laptop (Coffee
+Lake, 6 cores) running CachyOS Linux, measured at 0.1.2. The reference is CachyOS's `zstd`
+1.6.0, built for x86-64-v3 (AVX2, BMI2); oxzstd is built with Rust 1.99.1 for the same target
+(`RUSTFLAGS="-C target-cpu=x86-64-v3"`), with its own release profile. Same benchmark, with
+`--rounds=5`; `html-4k` and `html-16k` are the benchmark's small inputs, the size of most web
+responses. The word list wasn't on this machine.
+
+A laptop throttles when it heats up, which here dropped both sides' speeds to a fifth for
+seconds at a time. So turbo was off (`/sys/devices/system/cpu/intel_pstate/no_turbo`), the
+cores held at 2.6 GHz, and the benchmark ran on one core (`taskset -c 2`); the CPU's
+thermal-throttle count didn't move during the run. The speeds are lower than the same machine
+reaches with turbo on, but both sides ran under the same conditions.
+
+The reference here is newer and built for a newer target than the 1.5.7 of the Apple
+silicon tables, so the percentages of the two sections don't compare directly.
 
 ### html-4k
 
 | Level | Size vs zstd | Compress MB/s | Compress vs zstd | Decompress MB/s | Decompress vs zstd |
 |---:|---:|---:|---:|---:|---:|
-| -1 | +0.00% | 485 / 490 | 99% | 1026 / 1195 | 86% |
-| 1 | -0.10% | 355 / 349 | 102% | 688 / 813 | 85% |
-| 3 | +0.10% | 297 / 295 | 101% | 655 / 784 | 84% |
-| 5 | +0.00% | 161 / 159 | 101% | 677 / 796 | 85% |
-| 9 | +0.31% | 78 / 66 | 118% | 681 / 815 | 84% |
-| 12 | +0.00% | 17 / 18 | 94% | 673 / 809 | 83% |
-| 19 | +0.21% | 3 / 3 | 100% | 668 / 789 | 85% |
+| -1 | +0.00% | 243 / 322 | 76% | 569 / 772 | 74% |
+| 1 | -0.10% | 183 / 252 | 73% | 382 / 562 | 68% |
+| 3 | +0.10% | 150 / 211 | 71% | 371 / 532 | 70% |
+| 5 | +0.00% | 70.1 / 95.6 | 73% | 382 / 552 | 69% |
+| 9 | +0.31% | 27.3 / 33.6 | 81% | 384 / 556 | 69% |
+| 12 | +0.00% | 8.16 / 10.8 | 76% | 380 / 546 | 70% |
+| 19 | +0.21% | 2.07 / 2.48 | 84% | 378 / 537 | 70% |
 
 ### html-16k
 
 | Level | Size vs zstd | Compress MB/s | Compress vs zstd | Decompress MB/s | Decompress vs zstd |
 |---:|---:|---:|---:|---:|---:|
-| -1 | +0.00% | 545 / 487 | 112% | 1066 / 1206 | 88% |
-| 1 | +0.08% | 463 / 411 | 113% | 880 / 1033 | 85% |
-| 3 | +0.17% | 372 / 346 | 108% | 842 / 975 | 86% |
-| 5 | +0.09% | 132 / 132 | 100% | 896 / 1017 | 88% |
-| 9 | +0.06% | 35 / 36 | 97% | 920 / 1072 | 86% |
-| 12 | +0.00% | 12 / 13 | 92% | 885 / 1032 | 86% |
-| 19 | +0.03% | 3 / 3 | 100% | 882 / 1017 | 87% |
+| -1 | +0.00% | 265 / 310 | 86% | 561 / 787 | 71% |
+| 1 | +0.08% | 224 / 280 | 80% | 466 / 689 | 68% |
+| 3 | +0.17% | 178 / 214 | 84% | 450 / 643 | 70% |
+| 5 | +0.09% | 60.7 / 75.2 | 81% | 476 / 686 | 69% |
+| 9 | +0.06% | 17.3 / 20.1 | 86% | 484 / 717 | 67% |
+| 12 | +0.00% | 6.09 / 8.23 | 74% | 467 / 685 | 68% |
+| 19 | +0.03% | 1.73 / 2.12 | 81% | 470 / 679 | 69% |
 
 ### html-500k
 
 | Level | Size vs zstd | Compress MB/s | Compress vs zstd | Decompress MB/s | Decompress vs zstd |
 |---:|---:|---:|---:|---:|---:|
-| -1 | -0.04% | 440 / 432 | 102% | 1175 / 1344 | 87% |
-| 1 | -0.02% | 434 / 406 | 107% | 1125 / 1356 | 83% |
-| 3 | +0.08% | 359 / 336 | 107% | 1136 / 1298 | 88% |
-| 5 | +0.16% | 133 / 124 | 107% | 1093 / 1273 | 86% |
-| 9 | +0.01% | 51 / 59 | 86% | 1219 / 1432 | 85% |
-| 12 | +0.02% | 31 / 36 | 86% | 1267 / 1482 | 85% |
-| 19 | +0.05% | 3 / 3 | 100% | 1170 / 1356 | 86% |
+| -1 | -0.04% | 238 / 263 | 91% | 578 / 798 | 72% |
+| 1 | -0.02% | 226 / 249 | 91% | 551 / 822 | 67% |
+| 3 | +0.08% | 184 / 199 | 92% | 563 / 789 | 71% |
+| 5 | +0.16% | 80.6 / 90.3 | 89% | 540 / 766 | 71% |
+| 9 | +0.01% | 31.2 / 37.2 | 84% | 602 / 855 | 70% |
+| 12 | +0.02% | 25.8 / 21.1 | 122% | 623 / 890 | 70% |
+| 19 | +0.05% | 1.80 / 2.23 | 81% | 577 / 797 | 72% |
 
 ### text-2m
 
 | Level | Size vs zstd | Compress MB/s | Compress vs zstd | Decompress MB/s | Decompress vs zstd |
 |---:|---:|---:|---:|---:|---:|
-| -1 | -0.04% | 294 / 240 | 123% | 772 / 894 | 86% |
-| 1 | -0.03% | 288 / 240 | 120% | 816 / 982 | 83% |
-| 3 | +0.07% | 254 / 214 | 119% | 846 / 971 | 87% |
-| 5 | -0.11% | 89 / 87 | 102% | 747 / 858 | 87% |
-| 9 | -0.03% | 32 / 38 | 84% | 892 / 1046 | 85% |
-| 12 | -0.04% | 14 / 18 | 78% | 975 / 1126 | 87% |
-| 19 | +0.03% | 2 / 2 | 100% | 957 / 1090 | 88% |
+| -1 | -0.04% | 163 / 180 | 90% | 397 / 558 | 71% |
+| 1 | -0.03% | 160 / 176 | 91% | 424 / 620 | 68% |
+| 3 | +0.07% | 153 / 142 | 108% | 443 / 600 | 74% |
+| 5 | -0.11% | 51.5 / 60.7 | 85% | 389 / 541 | 72% |
+| 9 | -0.03% | 18.7 / 22.5 | 83% | 460 / 653 | 70% |
+| 12 | -0.04% | 13.1 / 9.95 | 132% | 506 / 699 | 72% |
+| 19 | +0.03% | 1.60 / 1.96 | 81% | 503 / 673 | 75% |
 
-### words
-
-| Level | Size vs zstd | Compress MB/s | Compress vs zstd | Decompress MB/s | Decompress vs zstd |
-|---:|---:|---:|---:|---:|---:|
-| -1 | -0.01% | 286 / 299 | 96% | 764 / 913 | 84% |
-| 1 | +0.04% | 283 / 276 | 103% | 679 / 914 | 74% |
-| 3 | +0.10% | 159 / 146 | 109% | 558 / 694 | 80% |
-| 5 | +0.46% | 55 / 78 | 71% | 516 / 615 | 84% |
-| 9 | +0.23% | 19 / 38 | 50% | 566 / 685 | 83% |
-| 12 | +0.20% | 13 / 22 | 59% | 559 / 665 | 84% |
-| 19 | +0.09% | 3 / 3 | 100% | 489 / 570 | 86% |
-
-Built for `x86-64-v3` (Haswell and newer: AVX2, BMI2) instead, compression at the fast levels
-is 5 to 8% faster (`html-16k` level 1: 458 to 496 MB/s, level 3: 373 to 392; `text-2m` level
-1: 291 to 311) and decompression -2 to +4%. To get this, build with
-`RUSTFLAGS="-C target-cpu=x86-64-v3"`, or `-C target-cpu=native` for the machine you build on.
+Built for the default x86-64 target instead (a binary that runs on any x86-64), oxzstd is 11
+to 16% slower to compress and 13 to 15% slower to decompress (`html-16k` level 1: 224 to 195
+MB/s compressing, 466 to 404 decompressing; `text-2m` level 1: 160 to 143 and 424 to 365). To
+build for the newer target, use `RUSTFLAGS="-C target-cpu=x86-64-v3"`, or
+`-C target-cpu=native` for the machine you build on.
 
 What differs from Apple silicon:
 
-- Compression at the fast levels, the ones a web server uses, is at or ahead of this build of
-  the reference: 101 to 120% at levels 1 and 3, and level with it on the 4 KB input.
-- Decompression trails more, at 74 to 88% (on Apple silicon 90 to 106% for text and HTML): on
+- Compression trails this reference more: 71 to 92% at levels -1 to 9 (`text-2m` at level 3:
+  108%), and 71 to 86% on the small inputs at every level. At level 12 the large inputs
+  compress faster than the reference (122 and 132%), and level 19 runs at 81 to 84%.
+- Decompression trails more, at 67 to 75% (on Apple silicon 90 to 106% for text and HTML): on
   x86-64 the reference decodes Huffman literals with hand-written assembly.
-- The word list at levels 5 to 12 trails most (as low as 51%): the lazy searches wait on
-  memory, which the reference hides with prefetch instructions that safe Rust doesn't have.
-- Matches less than 16 bytes back are copied differently. On x86-64 the copy goes by whole
-  periods of the pattern, out of line, which decodes the word list 11 to 31% faster than
-  laying the pattern out a byte at a time. On Apple silicon the same code makes the compiler
-  build the whole sequence loop worse, and decoding everything else 1.5 to 20% slower, so
-  there the pattern is laid out a byte at a time (`copy_match` in `src/decode.rs`).
+- Matches less than 16 bytes back are copied differently. On x86-64, a match 8 to 15 bytes
+  back is copied in 8-byte chunks inside the sequence loop (5 to 11% faster decoding of text
+  and HTML than the out-of-line copy it had before 0.1.2), and one less than 8 bytes back
+  goes by whole periods of the pattern, out of line (which decoded the word list 11 to 31%
+  faster than laying the pattern out a byte at a time, measured when it took every match
+  under 16 bytes back). On Apple silicon the same code makes
+  the compiler build the whole sequence loop worse, and decoding everything else 1.5 to 20%
+  slower, so there a pattern under 16 bytes is laid out a byte at a time (`copy_match` in
+  `src/decode.rs`).
 
 ## What the numbers show
 
