@@ -51,6 +51,33 @@ fn streams_decode_to_their_input() {
 }
 
 #[test]
+fn a_small_stream_flushed_often() {
+    // Many small blocks in a frame of under 64 KiB: the fast finders copy such an input as it
+    // grows, a block at a time.
+    let data = html(60_000, 58);
+    let mut rng = Rng::new(59);
+    for level in [1, 2, 3] {
+        let mut c = StreamCompressor::new(Options::new(level), None);
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < data.len() {
+            let len = (1 + rng.below(3_000) as usize).min(data.len() - at);
+            c.write(&data[at..at + len], &mut out);
+            at += len;
+            c.flush(&mut out);
+            let so_far = oxzstd::decompress_partial(&out).unwrap();
+            assert!(
+                so_far == data[..at],
+                "level {level}: flushed after {at} bytes"
+            );
+        }
+        c.finish(&mut out);
+        assert!(oxzstd::decompress(&out).unwrap() == data, "level {level}");
+        assert!(zstd(&["-d"], &out) == data, "level {level}: the reference");
+    }
+}
+
+#[test]
 fn an_empty_stream_is_a_frame() {
     let mut c = StreamCompressor::new(Options::new(3), None);
     let mut out = Vec::new();

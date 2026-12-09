@@ -5,6 +5,112 @@ use std::ops::Range;
 
 use super::seq::{Reps, Seq, SeqStore};
 
+/// The input as a scan reads it: a slice, or a small input's copy in a [`Small`] buffer.
+pub(crate) trait Bytes<'a>: Copy {
+    /// All of it, for the less frequent work (measuring and recording matches).
+    fn all(self) -> &'a [u8];
+    fn read64(self, pos: usize) -> u64;
+    fn read32(self, pos: usize) -> u32;
+    fn byte(self, pos: usize) -> u8;
+}
+
+impl<'a> Bytes<'a> for &'a [u8] {
+    #[inline(always)]
+    fn all(self) -> &'a [u8] {
+        self
+    }
+    #[inline(always)]
+    fn read64(self, pos: usize) -> u64 {
+        read64(self, pos)
+    }
+    #[inline(always)]
+    fn read32(self, pos: usize) -> u32 {
+        read32(self, pos)
+    }
+    #[inline(always)]
+    fn byte(self, pos: usize) -> u8 {
+        self[pos]
+    }
+}
+
+/// The most input a [`Small`] copy holds.
+pub(crate) const SMALL: usize = 1 << 16;
+
+/// A small input's copy, kept from block to block of a frame.
+///
+/// Every index into it is masked to under [`SMALL`], and the buffer has 8 bytes more than
+/// that, so the compiler can see that no read needs a bounds check. For positions in the
+/// input the mask changes nothing.
+#[derive(Default)]
+pub(crate) struct SmallCopy {
+    buf: Vec<u8>,
+    /// How much of the frame's input is copied: within a frame it only grows.
+    copied: usize,
+}
+
+impl SmallCopy {
+    /// `src`, the frame's input up to the end of the block, read from the copy; `None` if it's
+    /// too long. Copies only what's new since the last block.
+    pub(crate) fn view(&mut self, src: &[u8]) -> Option<Small<'_>> {
+        if src.len() > SMALL {
+            return None;
+        }
+        if self.buf.is_empty() {
+            self.buf = vec![0; SMALL + 8];
+        }
+        let buf: &mut [u8; SMALL + 8] = self.buf.as_mut_slice().try_into().ok()?;
+        let from = if self.copied <= src.len() {
+            self.copied
+        } else {
+            0
+        };
+        buf.get_mut(from..src.len())?
+            .copy_from_slice(src.get(from..)?);
+        self.copied = src.len();
+        Some(Small {
+            buf,
+            len: src.len(),
+        })
+    }
+
+    /// Forgets the copy, for a new frame (keeping its memory).
+    pub(crate) fn reset(&mut self) {
+        self.copied = 0;
+    }
+}
+
+/// An input of at most [`SMALL`] bytes, read from its [`SmallCopy`].
+#[derive(Clone, Copy)]
+pub(crate) struct Small<'a> {
+    buf: &'a [u8; SMALL + 8],
+    len: usize,
+}
+
+impl<'a> Bytes<'a> for Small<'a> {
+    #[inline(always)]
+    fn all(self) -> &'a [u8] {
+        &self.buf[..self.len]
+    }
+    #[inline(always)]
+    fn read64(self, pos: usize) -> u64 {
+        let p = pos & (SMALL - 1);
+        let mut a = [0u8; 8];
+        a.copy_from_slice(&self.buf[p..p + 8]);
+        u64::from_le_bytes(a)
+    }
+    #[inline(always)]
+    fn read32(self, pos: usize) -> u32 {
+        let p = pos & (SMALL - 1);
+        let mut a = [0u8; 4];
+        a.copy_from_slice(&self.buf[p..p + 4]);
+        u32::from_le_bytes(a)
+    }
+    #[inline(always)]
+    fn byte(self, pos: usize) -> u8 {
+        self.buf[pos & (SMALL - 1)]
+    }
+}
+
 /// A match finder: turns one block of `src` into sequences, using everything before the
 /// block as history. `Send` and `Sync`, so the compressors that hold one are too.
 pub(crate) trait MatchFinder: Send + Sync {
