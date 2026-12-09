@@ -8,7 +8,9 @@ oxzstd against the reference C `zstd`, both single-threaded.
 **Version:** the Apple silicon tables were measured at 0.1.1. 0.1.2 makes the same output; it
 compresses 2 to 5% faster at levels 1 and 2 (measured on x86-64), and its faster copy of
 matches 8 to 15 bytes back is for x86-64 only. The [x86_64](#x86_64) section is measured at
-0.1.2.
+0.1.2. 0.1.3 also makes the same output, and is faster at levels 1 to 4: on the x86-64 machine
+(with both builds padded against the JCC erratum), 8 to 10% at level 3 on most inputs, 3 to 9%
+at level 4 on most inputs of 64 KB and more, and 2 to 3% at level 1 on inputs of 4 and 16 KB.
 
 **Inputs:** `words` is the system word list (`/usr/share/dict/words`); the rest come from
 the test corpus (`tests/common/mod.rs`), generated from fixed seeds: `text-2m` is
