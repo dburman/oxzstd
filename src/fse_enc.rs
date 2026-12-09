@@ -279,13 +279,36 @@ impl EncodeTable {
         }
         let high_limit = high.wrapping_add(1);
         let step = (size >> 1) + (size >> 3) + 3;
-        let mut position = 0usize;
-        for (s, &n) in norm.iter().enumerate() {
-            for _ in 0..n.max(0) {
-                spread[position] = s as u8;
-                position = (position + step) & mask;
-                while position >= high_limit {
+        // The masks only say what's already so (a table has at most `MAX_STATES` cells, and a
+        // spread at most `MAX_SYMBOLS` symbols), and spare the bounds checks.
+        if high_limit == size {
+            // No cell is kept for a low-probability symbol, so the k-th cell spread lands at
+            // k * step: the reference's quick spread. Lay the symbols out in order, 8 at a
+            // time (each run is overwritten from its end by the next), then scatter them.
+            let mut in_order = [0u8; MAX_STATES + 8];
+            let mut at = 0usize;
+            for (s, &n) in norm.iter().enumerate() {
+                let n = n.max(0) as usize;
+                let run = [s as u8; 8];
+                let mut i = 0;
+                while i < n {
+                    in_order[(at + i) & (MAX_STATES - 1)..][..8].copy_from_slice(&run);
+                    i += 8;
+                }
+                at += n;
+            }
+            for (k, &s) in in_order[..size].iter().enumerate() {
+                spread[(k * step) & mask & (MAX_STATES - 1)] = s;
+            }
+        } else {
+            let mut position = 0usize;
+            for (s, &n) in norm.iter().enumerate() {
+                for _ in 0..n.max(0) {
+                    spread[position & (MAX_STATES - 1)] = s as u8;
                     position = (position + step) & mask;
+                    while position >= high_limit {
+                        position = (position + step) & mask;
+                    }
                 }
             }
         }
@@ -296,8 +319,8 @@ impl EncodeTable {
         let states = &mut cells.states;
         let mut next = cumul;
         for (u, &s) in spread[..size].iter().enumerate() {
-            let s = s as usize;
-            states[next[s] as usize] = (size + u) as u16;
+            let s = s as usize & (MAX_SYMBOLS - 1);
+            states[next[s] as usize & (MAX_STATES - 1)] = (size + u) as u16;
             next[s] += 1;
         }
         let symbols = &mut cells.symbols;
