@@ -332,7 +332,8 @@ impl Stream {
         self.frame = Some((params, Frame::new(&params), Xxh64::new(0)));
     }
 
-    /// Writes `input[done..end]` as blocks of at most [`MAX_BLOCK`], the last flagged `last`.
+    /// Writes `input[done..end]` as blocks of at most [`MAX_BLOCK`] and the window, the last
+    /// flagged `last`.
     fn blocks(&mut self, end: usize, last: bool, out: &mut Vec<u8>) {
         let Some((params, frame, hash)) = self.frame.as_mut() else {
             return;
@@ -340,8 +341,11 @@ impl Stream {
         if self.done == end && last {
             block_header(true, 0, 0, out);
         }
+        // No block may be larger than the window (RFC 8878, section 3.1.1.2.4), which a small
+        // size hint makes smaller than most blocks.
+        let max_block = MAX_BLOCK.min(1 << params.window_log);
         while self.done < end {
-            let stop = (self.done + MAX_BLOCK).min(end);
+            let stop = (self.done + max_block).min(end);
             hash.update(&self.input[self.done..stop]);
             frame.block(
                 &self.input,

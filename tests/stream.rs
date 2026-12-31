@@ -162,3 +162,22 @@ fn smaller_frames_and_a_reset_mid_stream() {
     assert!(oxzstd::decompress(&out).unwrap() == data, "oxzstd");
     assert!(zstd(&["-d"], &out) == data, "the reference");
 }
+
+/// A hint is only a hint: one that's too small costs compression, and nothing else.
+#[test]
+fn a_wrong_size_hint_still_decodes() {
+    let data = text(300_000, 57);
+    for level in [-5, 1, 3, 5, 9, 13, 16, 19, 22] {
+        for hint in [0, 3, 1000, 5000, 100_000, 1 << 40] {
+            let mut c = StreamCompressor::new(Options::new(level), Some(hint));
+            let mut frame = Vec::new();
+            for part in data.chunks(90_000) {
+                c.write(part, &mut frame);
+            }
+            c.finish(&mut frame);
+            let decoded = oxzstd::decompress(&frame);
+            assert!(decoded.as_ref() == Ok(&data), "level {level}, hint {hint}");
+            assert!(zstd(&["-dc"], &frame) == data, "level {level}, hint {hint}");
+        }
+    }
+}
