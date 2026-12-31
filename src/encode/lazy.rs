@@ -8,7 +8,7 @@
 
 use std::ops::Range;
 
-use super::matcher::{MatchFinder, count, emit, hash, hash_word, read32, read64};
+use super::matcher::{MatchFinder, count, count_medium, emit, hash, hash_word, read32, read64};
 use super::params::{Params, Strategy};
 use super::seq::{Reps, SeqStore};
 
@@ -18,11 +18,34 @@ const SEARCH_STRENGTH: u32 = 8;
 /// A step above this stops entering every skipped position into the tables.
 const SKIPPING_STEP: usize = 8;
 
+/// What the longest match at a position has to beat to be used.
+#[derive(Clone, Copy)]
+pub(crate) enum Beat {
+    /// This length.
+    Len(usize),
+    /// This score, as [`gain`] gives it at a weight of 4 and no bonus.
+    Score(i64),
+}
+
+impl Beat {
+    /// A length that isn't enough at `offset` or any farther.
+    #[inline(always)]
+    fn len_at(self, offset: usize) -> usize {
+        match self {
+            Self::Len(len) => len,
+            Self::Score(score) => {
+                ((score + i64::from((offset as u32 + 3).ilog2())).max(0) / 4) as usize
+            }
+        }
+    }
+}
+
 /// How the parser finds the longest match at a position.
 pub(crate) trait Search: Send + Sync {
     /// The longest match at `ip` of at least 4 bytes, not reading at or past `end`: its
     /// length and offset. Enters the positions before `ip` into the tables first, only some
     /// of them when `skipping`. `next` says the next search is likely to be at `ip + 1`.
+    /// Only a match that could win against `beat` is of use, so others needn't be found.
     fn longest(
         &mut self,
         src: &[u8],
@@ -30,6 +53,7 @@ pub(crate) trait Search: Send + Sync {
         end: usize,
         skipping: bool,
         next: bool,
+        beat: Beat,
     ) -> Option<(usize, usize)>;
 
     /// A new block starts at `start`.
@@ -170,6 +194,7 @@ impl<const MLS: u32> Search for HashChain<MLS> {
         end: usize,
         skipping: bool,
         _next: bool,
+        beat: Beat,
     ) -> Option<(usize, usize)> {
         let cur = ip + 1;
         let low = cur.saturating_sub(self.window).max(1);
@@ -179,7 +204,11 @@ impl<const MLS: u32> Search for HashChain<MLS> {
             return None;
         }
         let min_chain = cur.saturating_sub(chain.len());
-        let mut best = Best::new(src, ip);
+        if index < low {
+            return None;
+        }
+        // The chain goes from the nearest candidate to the farthest.
+        let mut best = Best::new(src, ip, end, beat.len_at(cur - index))?;
         for _ in 0..self.attempts {
             if index < low {
                 break;
@@ -215,13 +244,17 @@ struct Best<'a> {
 }
 
 impl<'a> Best<'a> {
-    fn new(src: &'a [u8], ip: usize) -> Self {
-        Self {
-            ml: 3,
+    /// For matches longer than `beat` (and of at least 4 bytes) at `ip`; `None` if one can't
+    /// fit before `end`.
+    #[inline(always)]
+    fn new(src: &'a [u8], ip: usize, end: usize, beat: usize) -> Option<Self> {
+        let ml = beat.max(3);
+        (ip + ml < end).then(|| Self {
+            ml,
             found: None,
-            tail: read32(src, ip),
-            shifted: src,
-        }
+            tail: read32(src, ip + ml - 3),
+            shifted: &src[ml - 3..],
+        })
     }
 
     /// Measures the candidate `m` for `ip`; returns whether the match reaches `end`, so no
@@ -231,7 +264,7 @@ impl<'a> Best<'a> {
         // Only a match longer than the best so far is worth counting: check the 4 bytes that
         // end where it would have to reach.
         if read32(self.shifted, m) == self.tail {
-            let len = count(src, ip, m, end);
+            let len = count_medium(src, ip, m, end);
             if len > self.ml {
                 self.ml = len;
                 self.found = Some((len, ip - m));
@@ -398,6 +431,7 @@ impl<const MLS: u32, const ROW_LOG: u32> Search for Row<MLS, ROW_LOG> {
         end: usize,
         skipping: bool,
         next: bool,
+        beat: Beat,
     ) -> Option<(usize, usize)> {
         if skipping {
             self.next_to_update = ip;
@@ -439,24 +473,32 @@ impl<const MLS: u32, const ROW_LOG: u32> Search for Row<MLS, ROW_LOG> {
         };
         // Each candidate measured as it's found (nothing here writes the row). A row holds
         // fewer than a search may try, so only the row bounds the search: see `new`.
-        let mut best = Best::new(src, ip);
-        while matches != 0 {
-            let slot = (head + matches.trailing_zeros() as usize) & mask;
-            matches &= matches - 1;
-            let index = positions[slot] as usize;
-            if index < low {
-                break;
+        let mut found = None;
+        // The nearest candidate; the others' offsets are longer.
+        let newest = positions[(head + matches.trailing_zeros() as usize) & mask] as usize;
+        if matches != 0
+            && newest >= low
+            && let Some(mut best) = Best::new(src, ip, end, beat.len_at(ip + 1 - newest))
+        {
+            while matches != 0 {
+                let slot = (head + matches.trailing_zeros() as usize) & mask;
+                matches &= matches - 1;
+                let index = positions[slot] as usize;
+                if index < low {
+                    break;
+                }
+                if best.try_candidate(src, ip, index - 1, end) {
+                    break;
+                }
             }
-            if best.try_candidate(src, ip, index - 1, end) {
-                break;
-            }
+            found = best.found;
         }
         // The current position goes in now, saving the next update a step.
         let slot = self.next_slot(row);
         self.tags[row + slot] = tag;
         self.table[row + slot] = ip as u32 + 1;
         self.next_to_update = ip + 1;
-        best.found
+        found
     }
 
     fn begin_block(&mut self, start: usize) {
@@ -493,7 +535,9 @@ impl<S: Search> MatchFinder for Lazy<S> {
                 // Without a match, the next search is at `ip + 1` while the step is 1; with
                 // one, it is for the lazy parsers.
                 let near = (ip - anchor) >> SEARCH_STRENGTH == 0;
-                if let Some((len, offset)) = self.search.longest(src, ip, end, self.skipping, near)
+                if let Some((len, offset)) =
+                    self.search
+                        .longest(src, ip, end, self.skipping, near, Beat::Len(best.len))
                     && len > best.len
                 {
                     best = Candidate {
@@ -525,11 +569,12 @@ impl<S: Search> MatchFinder for Lazy<S> {
                             offset: 0,
                         };
                     }
+                    let score = gain(best.len, best.off_base(), 4, bonus);
+                    let beat = Beat::Score(score);
                     if let Some((len, offset)) =
                         self.search
-                            .longest(src, ip, end, self.skipping, look < self.depth)
-                        && gain(len, offset as u32 + 3, 4, 0)
-                            > gain(best.len, best.off_base(), 4, bonus)
+                            .longest(src, ip, end, self.skipping, look < self.depth, beat)
+                        && gain(len, offset as u32 + 3, 4, 0) > score
                     {
                         best = Candidate {
                             start: ip,
@@ -579,6 +624,27 @@ impl<S: Search> MatchFinder for Lazy<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_match_too_short_to_try_could_have_won() {
+        for best_len in 4..40 {
+            for best_off_base in [1, 4, 5, 100, 70_000, 1 << 22, (1 << 27) + 3] {
+                for bonus in [4, 7] {
+                    let score = gain(best_len, best_off_base, 4, bonus);
+                    for nearest in [1usize, 2, 12, 13, 60, 5000, 1 << 20, 1 << 27] {
+                        let len = Beat::Score(score).len_at(nearest);
+                        for offset in [nearest, nearest + 1, nearest * 2, nearest * 9] {
+                            // What decides in the parser.
+                            assert!(gain(len, offset as u32 + 3, 4, 0) <= score || len == 0);
+                        }
+                        // And no stricter than that: one longer wins at the nearest.
+                        assert!(gain(len + 1, nearest as u32 + 3, 4, 0) > score);
+                    }
+                }
+            }
+        }
+        assert_eq!(Beat::Len(9).len_at(1 << 20), 9);
+    }
 
     #[test]
     fn tag_masks_mark_exactly_the_equal_bytes() {

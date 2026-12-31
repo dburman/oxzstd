@@ -197,6 +197,32 @@ pub(crate) fn count(src: &[u8], a: usize, b: usize, limit: usize) -> usize {
         .count()
 }
 
+/// [`count`], out of line for the few matches that go on past what was compared inline.
+#[inline(never)]
+fn count_rest(src: &[u8], a: usize, b: usize, limit: usize) -> usize {
+    count(src, a, b, limit)
+}
+
+/// [`count`] for matches of around 8 bytes (as the lazy strategies find them): the first 16
+/// bytes compared at once, with no branch on whether the match ends in the first 8, which
+/// can't be predicted.
+#[inline(always)]
+pub(crate) fn count_medium(src: &[u8], a: usize, b: usize, limit: usize) -> usize {
+    // One check for each 16 bytes.
+    if let (true, Some(x), Some(y)) = (
+        a + 16 <= limit,
+        src.get(a..).and_then(|x| x.first_chunk::<16>()),
+        src.get(b..).and_then(|y| y.first_chunk::<16>()),
+    ) {
+        let diff = u128::from_le_bytes(*x) ^ u128::from_le_bytes(*y);
+        if diff != 0 {
+            return (diff.trailing_zeros() / 8) as usize;
+        }
+        return 16 + count_rest(src, a + 16, b + 16, limit);
+    }
+    count_rest(src, a, b, limit)
+}
+
 /// [`count`] for matches that are mostly short (as the fast strategies find them): the first
 /// 8 bytes compared at once, without setting up the loop.
 #[inline(always)]
@@ -329,6 +355,24 @@ mod tests {
         for mls in 3..=8 {
             for pos in 0..40 {
                 assert!(hash_dyn(&src, pos, mls, 12) < 1 << 12);
+            }
+        }
+    }
+
+    #[test]
+    fn counts_agree() {
+        // Differing at each place around the 8 and 16 bytes compared at once, or nowhere, and
+        // with the limit at each place too.
+        for same in 0..40 {
+            let mut data = vec![7u8; 100];
+            if same < 39 {
+                data[50 + same] = 8;
+            }
+            for limit in 50..=90 {
+                let want = (50..limit).take_while(|&i| data[i] == data[i - 50]).count();
+                for f in [count, count_short, count_medium] {
+                    assert_eq!(f(&data, 50, 0, limit), want, "{same} the same, to {limit}");
+                }
             }
         }
     }

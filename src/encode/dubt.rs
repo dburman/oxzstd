@@ -6,8 +6,8 @@
 //! Positions no search reaches (most of those inside long matches) are never sorted at all,
 //! which is where the time goes in a tree that sorts every position as it's entered.
 
-use super::lazy::Search;
-use super::matcher::{count, hash};
+use super::lazy::{Beat, Search};
+use super::matcher::{count_medium, hash};
 use super::params::Params;
 
 /// The mark in a position's second slot until it has been sorted. Indices (position + 1) are
@@ -82,7 +82,7 @@ impl<const MLS: u32> Dubt<MLS> {
             let next = 2 * (index & self.mask);
             let m = index - 1;
             let mut len = common_smaller.min(common_larger);
-            len += count(src, pos + len, m + len, end);
+            len += count_medium(src, pos + len, m + len, end);
             if pos + len == end {
                 // No way to tell which side it goes: stop, to keep the tree consistent.
                 break;
@@ -153,6 +153,7 @@ impl<const MLS: u32> Search for Dubt<MLS> {
         end: usize,
         _skipping: bool,
         _next: bool,
+        _beat: Beat,
     ) -> Option<(usize, usize)> {
         if ip < self.next_to_update {
             // Passed over as part of a repetition.
@@ -180,7 +181,7 @@ impl<const MLS: u32> Search for Dubt<MLS> {
             let next = 2 * (index & self.mask);
             let m = index - 1;
             let mut len = common_smaller.min(common_larger);
-            len += count(src, ip + len, m + len, end);
+            len += count_medium(src, ip + len, m + len, end);
             if len > best_len {
                 if len > match_end - index {
                     match_end = index + len;
