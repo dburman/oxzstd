@@ -11,6 +11,10 @@ matches 8 to 15 bytes back is for x86-64 only. The [x86_64](#x86_64) section is 
 0.1.2. 0.1.3 also makes the same output, and is faster at levels 1 to 4: on the x86-64 machine
 (with both builds padded against the JCC erratum), 8 to 10% at level 3 on most inputs, 3 to 9%
 at level 4 on most inputs of 64 KB and more, and 2 to 3% at level 1 on inputs of 4 and 16 KB.
+0.1.5 again makes the same output, and on the same machine (padded the same way) takes 17 to
+24% fewer cycles to compress at levels 8 to 10 on inputs of 64 KB and more, 14 to 17% at level
+7 and 8 to 11% at level 6, and 1 to 5% fewer to decompress level 9 data, the most on small
+inputs.
 
 **Inputs:** `words` is the system word list (`/usr/share/dict/words`); the rest come from
 the test corpus (`tests/common/mod.rs`), generated from fixed seeds: `text-2m` is

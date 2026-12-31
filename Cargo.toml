@@ -1,6 +1,6 @@
 [package]
 name = "oxzstd"
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 rust-version = "1.95"
 description = "Zstandard (RFC 8878) compression and decompression in safe Rust, with no dependencies"
