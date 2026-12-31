@@ -124,17 +124,24 @@ impl<'a> BackwardBits<'a> {
     }
 
     /// The next `n` (at most 57) bits, with no refill: the caller has made sure they're in
-    /// the window. Bits just before the start of the stream read as zeros; once reads have
-    /// gone a whole window past it they're meaningless, but still `n` bits wide, and
-    /// [`overflowed`](Self::overflowed) says so.
+    /// the window. A read that goes past the start of the stream is meaningless, but still `n`
+    /// bits wide, and [`overflowed`](Self::overflowed) says so.
     #[inline(always)]
     pub(crate) fn read_fast(&mut self, n: u32) -> u64 {
-        let v = self.peek_fast(n);
-        self.consumed += n;
-        v
+        if cfg!(target_feature = "bmi2") {
+            // Shifted down to the low end and masked: fewer instructions than shifting up and
+            // down, but only with BMI2's shifts and mask. Without them it's more.
+            self.consumed += n;
+            self.container.wrapping_shr(self.consumed.wrapping_neg()) & !(u64::MAX << n)
+        } else {
+            let v = self.peek_fast(n);
+            self.consumed += n;
+            v
+        }
     }
 
-    /// [`read_fast`](Self::read_fast) without consuming the bits.
+    /// The bits [`read_fast`](Self::read_fast) would give, without consuming them. Here bits
+    /// just before the start of the stream read as zeros, as a Huffman lookup near it needs.
     #[inline(always)]
     pub(crate) fn peek_fast(&self, n: u32) -> u64 {
         // A wrapping shift is one instruction; the shift only reaches 64 past the start.
@@ -233,7 +240,13 @@ mod tests {
             let n = widths[i % widths.len()];
             i += 1;
             fast.reload();
-            assert_eq!(slow.read(n), fast.read_fast(n), "{n} bits after {total}");
+            let (a, b) = (slow.read(n), fast.read_fast(n));
+            if fast.overflowed() {
+                // Past the start only the width is promised.
+                assert_eq!(b >> n, 0, "{n} bits after {total}");
+            } else {
+                assert_eq!(a, b, "{n} bits after {total}");
+            }
             total += n as isize;
             assert_eq!(slow.remaining(), fast.remaining());
         }

@@ -607,22 +607,47 @@ impl SeqTable {
         }
         let step = (size >> 1) + (size >> 3) + 3;
         let mask = size - 1;
-        let mut position = 0usize;
-        for (s, &c) in counts.iter().enumerate() {
-            for _ in 0..c.max(0) {
-                symbols[position] = s as u8;
-                position = (position + step) & mask;
-                while position >= high {
+        if high == size && log >= 5 {
+            // No cell is kept back at the top, so none is skipped: lay the symbols out in
+            // order, 8 at a time, then put each in its place. (From 32 cells the step is odd,
+            // so it reaches every cell once.) The counts add up to `size`, at most 512.
+            let mut in_order = [0u8; 512 + 8];
+            let mut at = 0usize;
+            for (s, &c) in counts.iter().enumerate() {
+                let c = c.max(0) as usize;
+                let run = [s as u8; 8];
+                // The first 8 whatever the count (the next symbol overwrites any excess), so
+                // small counts take no branch that's hard to predict.
+                in_order[at..at + 8].copy_from_slice(&run);
+                let mut i = 8;
+                while i < c {
+                    in_order[at + i..at + i + 8].copy_from_slice(&run);
+                    i += 8;
+                }
+                at += c;
+            }
+            for (k, &s) in in_order[..size].iter().enumerate() {
+                symbols[(k * step) & mask & 511] = s;
+            }
+        } else {
+            let mut position = 0usize;
+            for (s, &c) in counts.iter().enumerate() {
+                for _ in 0..c.max(0) {
+                    symbols[position] = s as u8;
                     position = (position + step) & mask;
+                    while position >= high {
+                        position = (position + step) & mask;
+                    }
                 }
             }
-        }
-        if position != 0 {
-            return Err(Error::Corrupt("FSE spread did not end where it began"));
+            if position != 0 {
+                return Err(Error::Corrupt("FSE spread did not end where it began"));
+            }
         }
         self.cells.clear();
         self.cells.extend(symbols[..size].iter().map(|&sym| {
-            let s = usize::from(sym);
+            // At most 64 symbols, checked above; the mask spares a check for each lookup.
+            let s = usize::from(sym) & 63;
             let state = next[s];
             next[s] += 1;
             let bits = log - state.ilog2();
@@ -1161,6 +1186,25 @@ mod tests {
             assert_eq!(
                 format!("{:?}", table.cells),
                 format!("{:?}", two_step.cells)
+            );
+        }
+        // No count of -1, so the quick spread: counts either side of its 8 at a time, zeros
+        // between and at the end, at every log.
+        for log in 5..=9 {
+            let mut counts = vec![0i16, 1, 7, 0, 8, 9, 0, 0, 2, 1];
+            let used: i16 = counts.iter().sum();
+            counts.push((1 << log) - used);
+            counts.extend([0, 0]);
+            let two_step = SeqTable::new(
+                &fse::build_decode_table(&counts, log).unwrap(),
+                Field::LitLen,
+            )
+            .unwrap();
+            table.rebuild(&counts, log, Field::LitLen).unwrap();
+            assert_eq!(
+                format!("{:?}", table.cells),
+                format!("{:?}", two_step.cells),
+                "log {log}"
             );
         }
         // A skewed distribution at the largest log, and one that doesn't fill the table.
