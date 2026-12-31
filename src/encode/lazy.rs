@@ -22,13 +22,14 @@ const SKIPPING_STEP: usize = 8;
 pub(crate) trait Search: Send + Sync {
     /// The longest match at `ip` of at least 4 bytes, not reading at or past `end`: its
     /// length and offset. Enters the positions before `ip` into the tables first, only some
-    /// of them when `skipping`.
+    /// of them when `skipping`. `next` says the next search is likely to be at `ip + 1`.
     fn longest(
         &mut self,
         src: &[u8],
         ip: usize,
         end: usize,
         skipping: bool,
+        next: bool,
     ) -> Option<(usize, usize)>;
 
     /// A new block starts at `start`.
@@ -168,6 +169,7 @@ impl<const MLS: u32> Search for HashChain<MLS> {
         ip: usize,
         end: usize,
         skipping: bool,
+        _next: bool,
     ) -> Option<(usize, usize)> {
         let cur = ip + 1;
         let low = cur.saturating_sub(self.window).max(1);
@@ -258,6 +260,9 @@ pub(crate) struct Row<const MLS: u32, const ROW_LOG: u32> {
     window: usize,
     /// The first position not yet entered into the rows.
     next_to_update: usize,
+    /// The position after the last one searched, with its row and tag, worked out early:
+    /// see `longest`.
+    ahead: (usize, usize, u8),
 }
 
 /// After a match longer than this, only the positions at its start and end go into the rows.
@@ -285,6 +290,7 @@ impl<const MLS: u32, const ROW_LOG: u32> Row<MLS, ROW_LOG> {
             hash_bits: p.hash_log - ROW_LOG,
             window: 1 << p.window_log,
             next_to_update: 0,
+            ahead: (usize::MAX, 0, 0),
         }
     }
 
@@ -382,6 +388,7 @@ impl<const MLS: u32, const ROW_LOG: u32> Search for Row<MLS, ROW_LOG> {
         self.table.fill(0);
         self.tags.fill(0);
         self.next_to_update = 0;
+        self.ahead.0 = usize::MAX;
     }
 
     fn longest(
@@ -390,6 +397,7 @@ impl<const MLS: u32, const ROW_LOG: u32> Search for Row<MLS, ROW_LOG> {
         ip: usize,
         end: usize,
         skipping: bool,
+        next: bool,
     ) -> Option<(usize, usize)> {
         if skipping {
             self.next_to_update = ip;
@@ -397,7 +405,18 @@ impl<const MLS: u32, const ROW_LOG: u32> Search for Row<MLS, ROW_LOG> {
             self.update(src, ip);
         }
         let low = (ip + 1).saturating_sub(self.window).max(1);
-        let (row, tag) = self.locate(src, ip);
+        let (row, tag) = if self.ahead.0 == ip {
+            (self.ahead.1, self.ahead.2)
+        } else {
+            self.locate(src, ip)
+        };
+        // If the next position is searched next, read its row now, so that its loads from
+        // memory overlap this search. (A real prefetch would need unsafe code.)
+        if next && ip + 9 <= src.len() {
+            let (next, next_tag) = self.locate(src, ip + 1);
+            std::hint::black_box(u32::from(self.tags[next]) ^ self.table[next]);
+            self.ahead = (ip + 1, next, next_tag);
+        }
         let (entries, mask) = (Self::ENTRIES, Self::MASK);
         // Sliced once, so an entry picked by a masked slot needs no check.
         let (tags, positions) = (
@@ -442,6 +461,8 @@ impl<const MLS: u32, const ROW_LOG: u32> Search for Row<MLS, ROW_LOG> {
 
     fn begin_block(&mut self, start: usize) {
         self.next_to_update = self.next_to_update.max(start.saturating_sub(self.window));
+        // The input may have moved since the last block.
+        self.ahead.0 = usize::MAX;
     }
 }
 
@@ -469,7 +490,10 @@ impl<S: Search> MatchFinder for Lazy<S> {
                 best.len = len;
             }
             if self.depth > 0 || best.len == 0 {
-                if let Some((len, offset)) = self.search.longest(src, ip, end, self.skipping)
+                // Without a match, the next search is at `ip + 1` while the step is 1; with
+                // one, it is for the lazy parsers.
+                let near = (ip - anchor) >> SEARCH_STRENGTH == 0;
+                if let Some((len, offset)) = self.search.longest(src, ip, end, self.skipping, near)
                     && len > best.len
                 {
                     best = Candidate {
@@ -501,7 +525,9 @@ impl<S: Search> MatchFinder for Lazy<S> {
                             offset: 0,
                         };
                     }
-                    if let Some((len, offset)) = self.search.longest(src, ip, end, self.skipping)
+                    if let Some((len, offset)) =
+                        self.search
+                            .longest(src, ip, end, self.skipping, look < self.depth)
                         && gain(len, offset as u32 + 3, 4, 0)
                             > gain(best.len, best.off_base(), 4, bonus)
                     {

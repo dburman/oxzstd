@@ -152,6 +152,7 @@ impl<const MLS: u32> Search for Dubt<MLS> {
         ip: usize,
         end: usize,
         _skipping: bool,
+        _next: bool,
     ) -> Option<(usize, usize)> {
         if ip < self.next_to_update {
             // Passed over as part of a repetition.
