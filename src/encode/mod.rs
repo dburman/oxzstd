@@ -346,7 +346,9 @@ impl Stream {
         let max_block = MAX_BLOCK.min(1 << params.window_log);
         while self.done < end {
             let stop = (self.done + max_block).min(end);
-            hash.update(&self.input[self.done..stop]);
+            if self.options.checksum {
+                hash.update(&self.input[self.done..stop]);
+            }
             frame.block(
                 &self.input,
                 self.done..stop,

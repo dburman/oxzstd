@@ -78,6 +78,29 @@ fn a_small_stream_flushed_often() {
 }
 
 #[test]
+fn a_stream_without_a_checksum_differs_only_by_it() {
+    // Several blocks, with a flush part way.
+    let data = html(400_000, 61);
+    for level in [-5, 1, 3, 9] {
+        let [with, without] = [true, false].map(|checksum| {
+            let mut c = StreamCompressor::new(Options::new(level).checksum(checksum), None);
+            let mut out = Vec::new();
+            c.write(&data[..150_000], &mut out);
+            c.flush(&mut out);
+            c.write(&data[150_000..], &mut out);
+            c.finish(&mut out);
+            assert!(oxzstd::decompress(&out).unwrap() == data, "level {level}");
+            assert!(zstd(&["-d"], &out) == data, "level {level}: the reference");
+            out
+        });
+        // The header's flag, and the 4 bytes at the end.
+        let mut expected = with[..with.len() - 4].to_vec();
+        expected[4] &= !0x04;
+        assert!(without == expected, "level {level}");
+    }
+}
+
+#[test]
 fn an_empty_stream_is_a_frame() {
     let mut c = StreamCompressor::new(Options::new(3), None);
     let mut out = Vec::new();
