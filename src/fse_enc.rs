@@ -225,7 +225,8 @@ pub(crate) struct TableView<'a> {
 }
 
 impl TableView<'_> {
-    /// Encodes `symbol` without flushing: at most the table's log in bits. An RLE table needs
+    /// Encodes `symbol`, adding the bits that let the decoder step back to `state`, without
+    /// flushing: at most the table's log in bits. An RLE table needs
     /// no special case: its one transform is all zeros, so it writes nothing and stays in
     /// state 0.
     #[inline(always)]
@@ -250,6 +251,18 @@ pub(crate) struct EncodeTable {
     cells: Box<Cells>,
 }
 
+impl Default for EncodeTable {
+    fn default() -> Self {
+        Self {
+            log: 0,
+            cells: Box::new(Cells {
+                symbols: [Transform::default(); MAX_SYMBOLS],
+                states: [0; MAX_STATES],
+            }),
+        }
+    }
+}
+
 /// A table's transforms and states, together: an encoding loop needs one pointer per table.
 #[derive(Clone, Debug)]
 struct Cells {
@@ -262,6 +275,14 @@ struct Cells {
 impl EncodeTable {
     /// Builds the table for `norm` (the same spread as the decoder's).
     pub(crate) fn new(norm: &[i16], log: u32) -> Self {
+        let mut table = Self::default();
+        table.rebuild(norm, log);
+        table
+    }
+
+    /// Makes this the table for `norm`, in the memory it has. What an earlier table leaves
+    /// behind (symbols past `norm`'s, states past this size) is never looked at.
+    pub(crate) fn rebuild(&mut self, norm: &[i16], log: u32) {
         let size = 1usize << log;
         let mask = size - 1;
         let mut high = size - 1;
@@ -312,18 +333,15 @@ impl EncodeTable {
                 }
             }
         }
-        let mut cells = Box::new(Cells {
-            symbols: [Transform::default(); MAX_SYMBOLS],
-            states: [0; MAX_STATES],
-        });
-        let states = &mut cells.states;
+        self.log = log;
+        let states = &mut self.cells.states;
         let mut next = cumul;
         for (u, &s) in spread[..size].iter().enumerate() {
             let s = s as usize & (MAX_SYMBOLS - 1);
             states[next[s] as usize & (MAX_STATES - 1)] = (size + u) as u16;
             next[s] += 1;
         }
-        let symbols = &mut cells.symbols;
+        let symbols = &mut self.cells.symbols;
         let mut total: i32 = 0;
         for (s, &n) in norm.iter().enumerate() {
             symbols[s] = match n {
@@ -352,20 +370,13 @@ impl EncodeTable {
                 }
             };
         }
-        Self { log, cells }
     }
 
-    /// The table for one symbol that needs no bits (RLE mode).
-    pub(crate) fn rle(symbol: u8) -> Self {
-        let mut cells = Box::new(Cells {
-            symbols: [Transform::default(); MAX_SYMBOLS],
-            states: [0; MAX_STATES],
-        });
-        cells.symbols[symbol as usize] = Transform {
-            delta_bits: 0,
-            delta_state: 0,
-        };
-        Self { log: 0, cells }
+    /// Makes this the table for one symbol that needs no bits (RLE mode).
+    pub(crate) fn rebuild_rle(&mut self, symbol: u8) {
+        self.log = 0;
+        self.cells.symbols[symbol as usize] = Transform::default();
+        self.cells.states[0] = 0;
     }
 
     /// The starting state for the last symbol encoded (the first one decoded).
@@ -378,19 +389,6 @@ impl EncodeTable {
         let bits_out = (t.delta_bits + (1 << 15)) >> 16;
         let value = (bits_out << 16).wrapping_sub(t.delta_bits);
         u32::from(self.cells.states[((value >> bits_out) as i32 + t.delta_state) as usize])
-    }
-
-    /// Encodes `symbol`, writing the bits that let the decoder step back to `state`.
-    #[inline]
-    pub(crate) fn encode(&self, w: &mut BitWriter, state: &mut u32, symbol: u8) {
-        if self.log == 0 {
-            return;
-        }
-        let t = self.cells.symbols[symbol as usize];
-        let bits_out = (*state + t.delta_bits) >> 16;
-        w.add(u64::from(*state), bits_out);
-        let next = ((*state >> bits_out) as i32 + t.delta_state) as usize;
-        *state = u32::from(self.cells.states[next]);
     }
 
     /// The table borrowed for an encoding loop.
@@ -416,18 +414,15 @@ pub(crate) fn cost(counts: &[u32], norm: &[i16], log: u32) -> Option<u64> {
             .collect()
     });
     let shift = 12 - log;
+    let (coded, past) = counts.split_at(counts.len().min(norm.len()));
+    // No branch on each count: which are zero can't be predicted.
     let mut bits = 0u64;
-    for (s, &c) in counts.iter().enumerate() {
-        if c == 0 {
-            continue;
-        }
-        let n = *norm.get(s)?;
-        if n == 0 {
-            return None;
-        }
+    let mut missing = past.iter().any(|&c| c > 0);
+    for (&c, &n) in coded.iter().zip(norm) {
+        missing |= c > 0 && n == 0;
         bits += u64::from(c) * u64::from(table[usize::from(n.unsigned_abs()) << shift]);
     }
-    Some(bits)
+    (!missing).then_some(bits)
 }
 
 /// Encodes `symbols` with two interleaved states (how Huffman weight lists are coded).
@@ -438,18 +433,28 @@ pub(crate) fn encode_interleaved(symbols: &[u8], table: &EncodeTable) -> Option<
     }
     let mut w = BitWriter::with_capacity(symbols.len());
     let n = symbols.len();
-    let (mut s1, mut s2) = (0u32, 0u32);
-    for i in (0..n).rev() {
-        let sym = symbols[i];
-        // Even positions go through the first state, odd ones through the second; the last
-        // two symbols seed the states.
-        let state = if i % 2 == 0 { &mut s1 } else { &mut s2 };
-        if i + 2 >= n {
-            *state = table.init(sym);
-        } else {
-            table.encode(&mut w, state, sym);
-        }
+    // Even positions go through the first state, odd ones through the second; the last two
+    // symbols seed the states.
+    let (even, odd) = if n.is_multiple_of(2) {
+        (symbols[n - 2], symbols[n - 1])
+    } else {
+        (symbols[n - 1], symbols[n - 2])
+    };
+    let (mut s1, mut s2) = (table.init(even), table.init(odd));
+    let view = table.view();
+    let (mut buf, mut bits) = w.split();
+    let mut rest = &symbols[..n - 2];
+    if let (1, Some((&last, before))) = (n % 2, rest.split_last()) {
+        view.encode(&mut bits, &mut s1, last);
+        rest = before;
     }
+    // Two at a time, so the states' work overlaps; at most 18 bits, after at most 7 + 9.
+    for pair in rest.as_chunks::<2>().0.iter().rev() {
+        view.encode(&mut bits, &mut s2, pair[1]);
+        view.encode(&mut bits, &mut s1, pair[0]);
+        bits.flush(&mut buf);
+    }
+    w = BitWriter::join(buf, bits);
     // The first state is read first, so it's flushed last.
     table.flush(&mut w, s2);
     table.flush(&mut w, s1);
@@ -528,14 +533,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_rebuilt_table_encodes_as_a_new_one() {
+        let bytes = |table: &EncodeTable, data: &[u8]| encode_interleaved(data, table).unwrap();
+        // Larger and smaller tables and RLE in turn, each over what the last one left.
+        let mut reused = EncodeTable::default();
+        for (symbols, log) in [(50u8, 9), (5, 5), (30, 8), (2, 6), (53, 9), (3, 5)] {
+            let data: Vec<u8> = (0..2000u32)
+                .map(|i| (i * i % 251) as u8 % symbols)
+                .collect();
+            let max = usize::from(symbols) - 1;
+            let norm = normalize(&counts_of(&data, max), data.len(), log, true).unwrap();
+            reused.rebuild(&norm, log);
+            let new = EncodeTable::new(&norm, log);
+            assert_eq!(bytes(&reused, &data), bytes(&new, &data));
+            // Nothing but the end mark: RLE takes no bits.
+            reused.rebuild_rle(symbols - 1);
+            assert_eq!(bytes(&reused, &[symbols - 1; 9]), [1]);
+        }
+    }
+
     fn round_trip(data: &[u8], norm: &[i16]) {
         let enc = EncodeTable::new(norm, 7);
         // One state, symbols encoded last to first.
-        let mut w = BitWriter::with_capacity(data.len());
+        let (mut buf, mut bits) = BitWriter::with_capacity(data.len()).split();
         let mut state = enc.init(data[data.len() - 1]);
         for &s in data[..data.len() - 1].iter().rev() {
-            enc.encode(&mut w, &mut state, s);
+            enc.view().encode(&mut bits, &mut state, s);
+            bits.flush(&mut buf);
         }
+        let mut w = BitWriter::join(buf, bits);
         enc.flush(&mut w, state);
         let bytes = w.finish_backward();
         let dec = fse::build_decode_table(norm, 7).unwrap();

@@ -79,6 +79,34 @@ impl SmallCopy {
     }
 }
 
+/// A finder's memory, kept for the next one when a compressor goes on to an input that needs
+/// other parameters: for small inputs, allocating and clearing it afresh costs a good part of
+/// what compressing does.
+#[derive(Default)]
+pub(crate) struct Memory {
+    pub(crate) tables: [Vec<u32>; 2],
+    pub(crate) small: SmallCopy,
+}
+
+impl Memory {
+    /// Table `i`'s memory as a table of `1 << log` zeros.
+    pub(crate) fn table(&mut self, i: usize, log: u32) -> Vec<u32> {
+        let mut table = std::mem::take(&mut self.tables[i]);
+        if table.capacity() < 1 << log {
+            return vec![0; 1 << log];
+        }
+        table.clear();
+        table.resize(1 << log, 0);
+        table
+    }
+
+    /// The small input's copy, empty.
+    pub(crate) fn small(&mut self) -> SmallCopy {
+        self.small.reset();
+        std::mem::take(&mut self.small)
+    }
+}
+
 /// An input of at most [`SMALL`] bytes, read from its [`SmallCopy`].
 #[derive(Clone, Copy)]
 pub(crate) struct Small<'a> {
@@ -120,6 +148,12 @@ pub(crate) trait MatchFinder: Send + Sync {
 
     /// Forgets everything, as if new, keeping the tables' memory (for the next frame).
     fn reset(&mut self);
+
+    /// Gives up the finder's memory, for the finder that takes its place. Only worth doing for
+    /// the fast strategies.
+    fn take_memory(&mut self) -> Memory {
+        Memory::default()
+    }
 }
 
 #[inline(always)]

@@ -7,7 +7,7 @@
 
 use std::ops::Range;
 
-use super::matcher::{Bytes, MatchFinder, SmallCopy, count_short, emit, hash_word};
+use super::matcher::{Bytes, MatchFinder, Memory, SmallCopy, count_short, emit, hash_word};
 use super::params::{Params, Strategy};
 use super::seq::{Reps, Seq, SeqStore};
 
@@ -55,9 +55,9 @@ impl<'a, B: Bytes<'a>> Scan<'_, B> {
 }
 
 impl<const MLS: u32> Fast<MLS> {
-    pub(crate) fn new(p: &Params) -> Self {
+    pub(crate) fn new(p: &Params, mut memory: Memory) -> Self {
         Self {
-            table: vec![0; 1 << p.hash_log],
+            table: memory.table(0, p.hash_log),
             hash_log: p.hash_log,
             // For the fast strategy the target length is the acceleration: 0 at levels 1
             // and 2 (a step of 2, so ip0 and ip1 cover every position), and more at the
@@ -68,7 +68,7 @@ impl<const MLS: u32> Fast<MLS> {
                 2
             },
             window: 1 << p.window_log,
-            small: SmallCopy::default(),
+            small: memory.small(),
         }
     }
 }
@@ -77,6 +77,13 @@ impl<const MLS: u32> MatchFinder for Fast<MLS> {
     fn reset(&mut self) {
         self.table.fill(0);
         self.small.reset();
+    }
+
+    fn take_memory(&mut self) -> Memory {
+        Memory {
+            tables: [std::mem::take(&mut self.table), Vec::new()],
+            small: std::mem::take(&mut self.small),
+        }
     }
 
     fn find(&mut self, src: &[u8], block: Range<usize>, reps: &mut Reps, store: &mut SeqStore) {

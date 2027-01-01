@@ -8,7 +8,7 @@
 
 use std::ops::Range;
 
-use super::matcher::{Bytes, MatchFinder, SmallCopy, count_short, emit, hash_word};
+use super::matcher::{Bytes, MatchFinder, Memory, SmallCopy, count_short, emit, hash_word};
 use super::params::Params;
 use super::seq::{Reps, SeqStore};
 
@@ -35,14 +35,14 @@ enum Found {
 }
 
 impl<const MLS: u32> DoubleFast<MLS> {
-    pub(crate) fn new(p: &Params) -> Self {
+    pub(crate) fn new(p: &Params, mut memory: Memory) -> Self {
         Self {
-            long: vec![0; 1 << p.hash_log],
+            long: memory.table(0, p.hash_log),
             long_log: p.hash_log,
-            short: vec![0; 1 << p.chain_log],
+            short: memory.table(1, p.chain_log),
             short_log: p.chain_log,
             window: 1 << p.window_log,
-            small: SmallCopy::default(),
+            small: memory.small(),
         }
     }
 }
@@ -190,6 +190,16 @@ impl<const MLS: u32> MatchFinder for DoubleFast<MLS> {
         self.long.fill(0);
         self.short.fill(0);
         self.small.reset();
+    }
+
+    fn take_memory(&mut self) -> Memory {
+        Memory {
+            tables: [
+                std::mem::take(&mut self.long),
+                std::mem::take(&mut self.short),
+            ],
+            small: std::mem::take(&mut self.small),
+        }
     }
 
     fn find(&mut self, src: &[u8], block: Range<usize>, reps: &mut Reps, store: &mut SeqStore) {

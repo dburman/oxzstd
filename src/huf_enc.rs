@@ -22,22 +22,29 @@ pub(crate) struct Code {
 
 /// Builds a code for `counts`, or `None` if fewer than two symbols occur.
 pub(crate) fn build(counts: &[u32; 256]) -> Option<Code> {
-    let used: Vec<usize> = (0..256).filter(|&s| counts[s] > 0).collect();
-    if used.len() < 2 {
+    // Listed without a branch on each count, which can't be predicted.
+    let mut listed = [0u8; 256];
+    let mut n = 0usize;
+    for (s, &c) in counts.iter().enumerate() {
+        listed[n & 0xFF] = s as u8;
+        n += usize::from(c > 0);
+    }
+    if n < 2 {
         return None;
     }
+    let used = &listed[..n];
     let mut lengths = [0u8; 256];
-    tree_lengths(counts, &used, &mut lengths);
-    limit_lengths(counts, &used, &mut lengths, MAX_BITS);
+    tree_lengths(counts, used, &mut lengths);
+    limit_lengths(counts, used, &mut lengths, MAX_BITS);
     let max_bits = used
         .iter()
-        .map(|&s| u32::from(lengths[s]))
+        .map(|&s| u32::from(lengths[s as usize]))
         .max()
         .unwrap_or(1);
     let mut codes = [0u16; 256];
     // Weights fill the decoder's table from the lowest weight up, symbols in order.
     let mut per_weight = [0u32; MAX_BITS as usize + 2];
-    for &s in &used {
+    for s in used.iter().map(|&s| usize::from(s)) {
         per_weight[(max_bits + 1 - u32::from(lengths[s])) as usize] += 1;
     }
     let mut start = [0u32; MAX_BITS as usize + 2];
@@ -46,7 +53,7 @@ pub(crate) fn build(counts: &[u32; 256]) -> Option<Code> {
         start[w] = next;
         next += per_weight[w] << (w - 1);
     }
-    for &s in &used {
+    for s in used.iter().map(|&s| usize::from(s)) {
         let w = (max_bits + 1 - u32::from(lengths[s])) as usize;
         codes[s] = (start[w] >> (w - 1)) as u16;
         start[w] += 1 << (w - 1);
@@ -55,87 +62,74 @@ pub(crate) fn build(counts: &[u32; 256]) -> Option<Code> {
         max_bits,
         lengths,
         codes,
-        last: *used.last().unwrap_or(&0),
+        last: usize::from(*used.last().unwrap_or(&0)),
     })
 }
 
-/// The lighter of the next leaf and the next internal node, taking it from its queue.
-fn lightest(
-    leaves: &[(u64, usize)],
-    weight: &[u64],
-    next_leaf: &mut usize,
-    next_inner: &mut usize,
-    made: usize,
-) -> (u64, usize) {
-    if *next_leaf < leaves.len()
-        && (*next_inner >= made || leaves[*next_leaf].0 <= weight[*next_inner])
-    {
-        *next_leaf += 1;
-        leaves[*next_leaf - 1]
-    } else {
-        *next_inner += 1;
-        (weight[*next_inner - 1], *next_inner - 1)
-    }
-}
-
 /// Unlimited Huffman code lengths.
-fn tree_lengths(counts: &[u32; 256], used: &[usize], lengths: &mut [u8; 256]) {
+///
+/// The working arrays are narrow because they're cleared for every block, and most blocks are
+/// small. The counts are of a block's literals, so they add up to at most 2^17.
+fn tree_lengths(counts: &[u32; 256], used: &[u8], lengths: &mut [u8; 256]) {
     // Nodes 0..n are leaves; internal nodes follow. Two queues instead of a heap: the leaves
     // sorted by weight, and the internal nodes, which come out in order of weight as they're
     // made. Ties go to the lower node (leaves before internal nodes), so the result is the
     // same as always taking the two lightest, lowest-numbered nodes.
     let n = used.len();
     // Sorted as one key each, the count above the index (under 256): the same order as the
-    // pairs, and faster to sort.
-    let mut keys = [0u64; 256];
-    for (i, &s) in used.iter().enumerate() {
-        keys[i] = u64::from(counts[s]) << 8 | i as u64;
+    // pairs, and faster to sort. A last key heavier than any node ends the queue.
+    let mut leaves = [u32::MAX; 257];
+    for (i, (key, &s)) in leaves.iter_mut().zip(used).enumerate() {
+        debug_assert!(counts[s as usize] < 1 << 24);
+        *key = counts[s as usize] << 8 | i as u32;
     }
-    keys[..n].sort_unstable();
-    let mut leaves = [(0u64, 0usize); 256];
-    for (leaf, &k) in leaves.iter_mut().zip(&keys[..n]) {
-        *leaf = (k >> 8, (k & 0xFF) as usize);
-    }
-    let leaves = &leaves[..n];
-    let mut parent = [0usize; 512];
-    let mut weight = [0u64; 512];
-    let (mut next_leaf, mut next_inner, mut next) = (0, n, n);
-    for _ in 1..n {
-        let (wa, a) = lightest(leaves, &weight, &mut next_leaf, &mut next_inner, next);
-        let (wb, b) = lightest(leaves, &weight, &mut next_leaf, &mut next_inner, next);
-        parent[a] = next;
-        parent[b] = next;
-        weight[next] = wa + wb;
-        next += 1;
+    leaves[..n].sort_unstable();
+    let mut parent = [0u16; 512];
+    // Heavier than any node until it's made.
+    let mut weight = [u32::MAX; 512];
+    let (mut next_leaf, mut next_inner) = (0usize, n);
+    for next in n..2 * n - 1 {
+        let mut sum = 0;
+        for _ in 0..2 {
+            // The lighter of the next leaf and the next internal node.
+            let (leaf, inner) = (leaves[next_leaf], weight[next_inner & 0x1FF]);
+            let is_leaf = leaf >> 8 <= inner;
+            let node = std::hint::select_unpredictable(is_leaf, leaf as usize & 0xFF, next_inner);
+            sum += std::hint::select_unpredictable(is_leaf, leaf >> 8, inner);
+            next_leaf += usize::from(is_leaf);
+            next_inner += usize::from(!is_leaf);
+            parent[node & 0x1FF] = next as u16;
+        }
+        weight[next & 0x1FF] = sum;
     }
     // Depth of each node from the root (the last one made).
-    let mut depth = [0u32; 512];
-    for node in (0..next.saturating_sub(1)).rev() {
-        depth[node] = depth[parent[node]] + 1;
+    let mut depth = [0u8; 512];
+    for node in (0..2 * n - 2).rev() {
+        depth[node] = depth[usize::from(parent[node]) & 0x1FF].saturating_add(1);
     }
-    for (i, &s) in used.iter().enumerate() {
-        lengths[s] = depth[i].min(255) as u8;
+    for (&s, &d) in used.iter().zip(&depth) {
+        lengths[s as usize] = d;
     }
 }
 
 /// Limits lengths to `max` while keeping the code complete (the Kraft sum exactly one), as
 /// the decoder requires.
-fn limit_lengths(counts: &[u32; 256], used: &[usize], lengths: &mut [u8; 256], max: u32) {
+fn limit_lengths(counts: &[u32; 256], used: &[u8], lengths: &mut [u8; 256], max: u32) {
     // A tree within the limit is complete already: nothing to do (most blocks).
-    if used.iter().all(|&s| u32::from(lengths[s]) <= max) {
+    if used.iter().all(|&s| u32::from(lengths[s as usize]) <= max) {
         return;
     }
     let unit = |len: u8| 1u64 << (max - u32::from(len));
     let target = 1u64 << max;
-    for &s in used {
+    for s in used.iter().map(|&s| usize::from(s)) {
         lengths[s] = lengths[s].min(max as u8);
     }
     // Rarest first, so lengthening costs the least.
-    let mut by_count: Vec<usize> = used.to_vec();
+    let mut by_count: Vec<usize> = used.iter().map(|&s| usize::from(s)).collect();
     // The keys are all different (the symbol breaks ties), so an unstable sort gives the same
     // order, faster.
     by_count.sort_unstable_by_key(|&s| (counts[s], Reverse(s)));
-    let mut kraft: u64 = used.iter().map(|&s| unit(lengths[s])).sum();
+    let mut kraft: u64 = used.iter().map(|&s| unit(lengths[s as usize])).sum();
     while kraft > target {
         // Lengthen the rarest symbol that can still grow.
         let Some(&s) = by_count.iter().find(|&&s| u32::from(lengths[s]) < max) else {
@@ -285,6 +279,68 @@ mod tests {
             c[b as usize] += 1;
         }
         c
+    }
+
+    /// The lengths by the definition: join the two lightest nodes, the lowest-numbered of
+    /// equals, until there's one.
+    fn plain_lengths(counts: &[u32; 256]) -> [u8; 256] {
+        let used: Vec<usize> = (0..256).filter(|&s| counts[s] > 0).collect();
+        // Leaves are numbered by weight, as the sorted queue has them.
+        let mut nodes: Vec<(u64, usize, Vec<usize>)> = used
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| (u64::from(counts[s]), i, vec![s]))
+            .collect();
+        let mut lengths = [0u8; 256];
+        let mut next = nodes.len();
+        while nodes.len() > 1 {
+            nodes.sort_by_key(|n| Reverse((n.0, n.1)));
+            let (a, b) = (nodes.pop().unwrap(), nodes.pop().unwrap());
+            let under: Vec<usize> = a.2.into_iter().chain(b.2).collect();
+            for &s in &under {
+                lengths[s] += 1;
+            }
+            nodes.push((a.0 + b.0, next, under));
+            next += 1;
+        }
+        lengths
+    }
+
+    #[test]
+    fn tree_lengths_are_huffmans() {
+        let mut x = 88_172_645_463_325_252u64;
+        let mut random = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        // From two symbols to every one, with even, uneven and mostly equal counts.
+        for n in [2, 3, 4, 7, 30, 70, 128, 200, 255, 256] {
+            for shape in 0..6 {
+                let mut c = [0u32; 256];
+                let mut left = n;
+                while left > 0 {
+                    let s = (random() & 0xFF) as usize;
+                    if c[s] == 0 {
+                        c[s] = match shape {
+                            0 => 1,
+                            1 => 1 + (random() % 3) as u32,
+                            2 => 1 + (random() % 500) as u32,
+                            3 => 1 << (random() % 9),
+                            4 => 1 + (random() % 20 * (random() % 20)) as u32,
+                            // Leaves that run out long before the internal nodes do.
+                            _ => 400 + (random() % 100) as u32,
+                        };
+                        left -= 1;
+                    }
+                }
+                let used: Vec<u8> = (0..=255u8).filter(|&s| c[s as usize] > 0).collect();
+                let mut lengths = [0u8; 256];
+                tree_lengths(&c, &used, &mut lengths);
+                assert_eq!(lengths, plain_lengths(&c), "{n} symbols, shape {shape}");
+            }
+        }
     }
 
     fn round_trip(data: &[u8]) {

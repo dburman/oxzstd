@@ -1,7 +1,6 @@
 //! A compressed block's body: the literals section and the sequences section (RFC 8878
 //! §3.1.1.3), with each table's mode chosen by estimated size.
 
-use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use super::seq::{Coded, SeqStore};
@@ -195,10 +194,9 @@ fn rle_or_raw_header(kind: u8, len: usize, out: &mut Vec<u8>) {
 }
 
 /// One stream's choice: the mode bits, the table to encode with, and its description.
-struct Choice {
+struct Choice<'a> {
     mode: u8,
-    /// The predefined tables are shared, not copied.
-    table: Cow<'static, EncodeTable>,
+    table: &'a EncodeTable,
     description: Vec<u8>,
     prior: Prior,
 }
@@ -224,33 +222,37 @@ fn predefined(default: (&[i16], u32)) -> &'static EncodeTable {
 
 /// Picks the cheapest mode for one stream's codes. Each candidate is priced first, and only
 /// the winner's table is built.
-fn choose(
+fn choose<'a>(
     counts: &[u32],
     nb_seq: usize,
     default: (&[i16], u32),
     max_log: u32,
     prior: Option<&Prior>,
-) -> Choice {
+    table: &'a mut EncodeTable,
+) -> Choice<'a> {
     let max = counts.iter().rposition(|&c| c > 0).unwrap_or(0);
     let used = counts.iter().filter(|&&c| c > 0).count();
-    let rle = |mode| Choice {
-        mode,
-        table: Cow::Owned(EncodeTable::rle(max as u8)),
-        description: if mode == 1 {
-            vec![max as u8]
-        } else {
-            Vec::new()
-        },
-        prior: Prior::Rle(max as u8),
+    let rle = |mode, table: &'a mut EncodeTable| {
+        table.rebuild_rle(max as u8);
+        Choice {
+            mode,
+            table,
+            description: if mode == 1 {
+                vec![max as u8]
+            } else {
+                Vec::new()
+            },
+            prior: Prior::Rle(max as u8),
+        }
     };
     if used == 1 && nb_seq > 2 {
-        return rle(1);
+        return rle(1, table);
     }
     if let Some(Prior::Rle(s)) = prior
         && used == 1
         && max == *s as usize
     {
-        return rle(3);
+        return rle(3, table);
     }
     let mut best: Option<(u64, Pick)> = None;
     let mut consider = |bits: u64, pick: Pick| {
@@ -280,7 +282,7 @@ fn choose(
     match best.map(|(_, pick)| pick) {
         Some(Pick::Predefined) => Choice {
             mode: 0,
-            table: Cow::Borrowed(predefined(default)),
+            table: predefined(default),
             description: Vec::new(),
             prior: Prior::Table {
                 norm: Norm::new(default.0),
@@ -289,11 +291,12 @@ fn choose(
         },
         Some(Pick::Repeat) => {
             let Some(Prior::Table { norm, log }) = prior else {
-                return rle(1);
+                return rle(1, table);
             };
+            table.rebuild(norm, *log);
             Choice {
                 mode: 3,
-                table: Cow::Owned(EncodeTable::new(norm, *log)),
+                table,
                 description: Vec::new(),
                 prior: Prior::Table {
                     norm: *norm,
@@ -301,19 +304,30 @@ fn choose(
                 },
             }
         }
-        Some(Pick::Fresh { norm, log }) => Choice {
-            mode: 2,
-            table: Cow::Owned(EncodeTable::new(&norm, log)),
-            description,
-            prior: Prior::Table { norm, log },
-        },
+        Some(Pick::Fresh { norm, log }) => {
+            table.rebuild(&norm, log);
+            Choice {
+                mode: 2,
+                table,
+                description,
+                prior: Prior::Table { norm, log },
+            }
+        }
         // Only reachable for an RLE-like stream of one or two sequences: code it as RLE.
-        None => rle(1),
+        None => rle(1, table),
     }
 }
 
+/// Memory for the sequence tables, reused from block to block.
+pub(crate) type Tables = [EncodeTable; 3];
+
 /// Writes the sequences section for `coded`, updating the tables in `entropy`.
-pub(crate) fn sequences(coded: &[Coded], entropy: &mut Entropy, out: &mut Vec<u8>) {
+pub(crate) fn sequences(
+    coded: &[Coded],
+    entropy: &mut Entropy,
+    [ll_table, of_table, ml_table]: &mut Tables,
+    out: &mut Vec<u8>,
+) {
     let n = coded.len();
     if n < 128 {
         out.push(n as u8);
@@ -328,9 +342,30 @@ pub(crate) fn sequences(coded: &[Coded], entropy: &mut Entropy, out: &mut Vec<u8
         return;
     }
     let (ll_counts, of_counts, ml_counts) = count_codes(coded);
-    let ll = choose(&ll_counts, n, (&fse::LL_DEFAULT, 6), 9, entropy.ll.as_ref());
-    let of = choose(&of_counts, n, (&fse::OF_DEFAULT, 5), 8, entropy.of.as_ref());
-    let ml = choose(&ml_counts, n, (&fse::ML_DEFAULT, 6), 9, entropy.ml.as_ref());
+    let ll = choose(
+        &ll_counts,
+        n,
+        (&fse::LL_DEFAULT, 6),
+        9,
+        entropy.ll.as_ref(),
+        ll_table,
+    );
+    let of = choose(
+        &of_counts,
+        n,
+        (&fse::OF_DEFAULT, 5),
+        8,
+        entropy.of.as_ref(),
+        of_table,
+    );
+    let ml = choose(
+        &ml_counts,
+        n,
+        (&fse::ML_DEFAULT, 6),
+        9,
+        entropy.ml.as_ref(),
+        ml_table,
+    );
     out.push((ll.mode << 6) | (of.mode << 4) | (ml.mode << 2));
     out.extend_from_slice(&ll.description);
     out.extend_from_slice(&of.description);
@@ -431,6 +466,7 @@ pub(crate) fn body(
     store: &SeqStore,
     entropy: &Entropy,
     raw_literals: bool,
+    tables: &mut Tables,
     out: &mut Vec<u8>,
 ) -> Entropy {
     let mut next = entropy.clone();
@@ -439,6 +475,6 @@ pub(crate) fn body(
     } else {
         literals(store.lits(), store.seqs().len(), &mut next, out);
     }
-    sequences(store.seqs(), &mut next, out);
+    sequences(store.seqs(), &mut next, tables, out);
     next
 }

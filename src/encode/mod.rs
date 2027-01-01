@@ -16,7 +16,7 @@ use dfast::DoubleFast;
 use dubt::Dubt;
 use fast::Fast;
 use lazy::{HashChain, Lazy, Row};
-use matcher::MatchFinder;
+use matcher::{MatchFinder, Memory};
 use opt::Optimal;
 use params::{Params, Strategy};
 use seq::{Reps, SeqStore};
@@ -24,7 +24,8 @@ use seq::{Reps, SeqStore};
 use crate::decode::{MAGIC, MAX_BLOCK};
 use crate::xxhash::Xxh64;
 
-fn finder(p: &Params) -> Box<dyn MatchFinder> {
+/// The finder for `p`, in `memory` if it can use it.
+fn finder(p: &Params, memory: Memory) -> Box<dyn MatchFinder> {
     /// One finder per minimum match (4 up to `max`), so each hashes with a constant length.
     macro_rules! by_length {
         ($max:literal, $make:expr) => {
@@ -40,10 +41,10 @@ fn finder(p: &Params) -> Box<dyn MatchFinder> {
         ($finder:ident) => {
             |mls| -> Box<dyn MatchFinder> {
                 match mls {
-                    4 => Box::new($finder::<4>::new(p)),
-                    5 => Box::new($finder::<5>::new(p)),
-                    6 => Box::new($finder::<6>::new(p)),
-                    _ => Box::new($finder::<7>::new(p)),
+                    4 => Box::new($finder::<4>::new(p, memory)),
+                    5 => Box::new($finder::<5>::new(p, memory)),
+                    6 => Box::new($finder::<6>::new(p, memory)),
+                    _ => Box::new($finder::<7>::new(p, memory)),
                 }
             }
         };
@@ -141,16 +142,18 @@ fn header_bytes(last: bool, kind: u32, size: usize) -> [u8; 3] {
 pub(crate) struct Context {
     finder: Option<(Params, Box<dyn MatchFinder>)>,
     store: SeqStore,
+    tables: block::Tables,
 }
 
 impl Context {
     /// A finder for `params`: the one from last time, cleared, if it was made for the same.
     fn finder(&mut self, params: &Params) -> &mut Box<dyn MatchFinder> {
-        if self.finder.as_ref().is_some_and(|(p, _)| p != params) {
-            self.finder = None;
-        }
+        let old = self.finder.take_if(|(p, _)| p != params);
         let fresh = self.finder.is_none();
-        let (_, f) = self.finder.get_or_insert_with(|| (*params, finder(params)));
+        let (_, f) = self.finder.get_or_insert_with(|| {
+            let memory = old.map_or_else(Memory::default, |(_, mut f)| f.take_memory());
+            (*params, finder(params, memory))
+        });
         if !fresh {
             f.reset();
         }
@@ -214,7 +217,13 @@ impl Frame {
             // again if it's no smaller than the block.
             let start = out.len();
             out.extend_from_slice(&[0; 3]);
-            let next = block::body(&store, &self.entropy, self.raw_literals, out);
+            let next = block::body(
+                &store,
+                &self.entropy,
+                self.raw_literals,
+                &mut ctx.tables,
+                out,
+            );
             let size = out.len() - start - 3;
             if size < data.len() {
                 out[start..start + 3].copy_from_slice(&header_bytes(last, 2, size));
