@@ -14,7 +14,9 @@ at level 4 on most inputs of 64 KB and more, and 2 to 3% at level 1 on inputs of
 0.1.5 again makes the same output, and on the same machine (padded the same way) takes 17 to
 24% fewer cycles to compress at levels 8 to 10 on inputs of 64 KB and more, 14 to 17% at level
 7 and 8 to 11% at level 6, and 1 to 5% fewer to decompress level 9 data, the most on small
-inputs.
+inputs. 0.1.6 makes the same output too. On web files through one reused `StreamCompressor`
+without a checksum (same machine and padding), it takes 10 to 16% fewer cycles at level 1 on
+files of 1 to 4 KB, 7 to 10% on 4 to 16 KB and 4 to 6% on larger ones.
 
 **Inputs:** `words` is the system word list (`/usr/share/dict/words`); the rest come from
 the test corpus (`tests/common/mod.rs`), generated from fixed seeds: `text-2m` is
