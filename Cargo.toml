@@ -90,3 +90,7 @@ debug = true
 [[bench]]
 name = "versus_zstd"
 harness = false
+
+[[bench]]
+name = "web_responses"
+harness = false

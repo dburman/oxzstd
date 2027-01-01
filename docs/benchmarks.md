@@ -31,6 +31,14 @@ changes in the machine's speed: from one run to the next the reference's own spe
 (the reference's benchmark leaves it out; oxzstd's `Options::checksum(false)`). Verifying one
 costs oxzstd about 5% of the decoding time for compressible inputs.
 
+**Web responses:** `cargo bench --bench web_responses -- [DIR...]` compresses many different
+responses the way a proxy does: through one reused `StreamCompressor`, at level 1, with no
+checksum and 1 MiB frames, written in 16 KiB pieces. Given directories it uses the web files
+in them, otherwise made-up ones. `scripts/compare-builds.sh OLD [NEW]` runs it on two versions
+in turn and compares their speed and output. On an Intel processor of the 6th to 10th
+generation, add `-C llvm-args=-x86-branches-within-32B-boundaries` to `RUSTFLAGS`, or where
+the code happens to land moves the results by a few percent.
+
 **Memory:** `scripts/bench-memory.sh FILE...`: peak resident memory of the whole process,
 from `/usr/bin/time -l`. For oxzstd, `examples/compress` and `examples/decompress`, which
 hold the whole input and output; for the reference, `zstd FILE -o OUT` and
