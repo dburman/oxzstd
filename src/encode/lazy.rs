@@ -10,6 +10,8 @@ use std::ops::Range;
 
 use super::matcher::{MatchFinder, count, count_medium, emit, hash, hash_word, read32, read64};
 use super::params::{Params, Strategy};
+#[cfg(feature = "prefetch")]
+use super::prefetch::prefetch;
 use super::seq::{Reps, SeqStore};
 
 /// Bytes scanned without a match before the scan starts skipping (the step grows by one every
@@ -293,9 +295,36 @@ pub(crate) struct Row<const MLS: u32, const ROW_LOG: u32> {
     window: usize,
     /// The first position not yet entered into the rows.
     next_to_update: usize,
-    /// The position after the last one searched, with its row and tag, worked out early:
-    /// see `longest`.
-    ahead: (usize, usize, u8),
+    ahead: Ahead,
+}
+
+/// The position after the last one searched, with its row and tag, worked out early: see
+/// `locate_searched`.
+#[cfg(not(feature = "prefetch"))]
+struct Ahead(usize, usize, u8);
+
+/// The hashes of the next positions, whose rows are being fetched: see `locate_next`.
+#[cfg(feature = "prefetch")]
+struct Ahead {
+    /// The position that the hashes start at.
+    pos: usize,
+    /// Each at its position modulo the length.
+    hashes: [u32; FETCH_AHEAD],
+}
+
+/// How many positions ahead rows are fetched, as in the reference.
+#[cfg(feature = "prefetch")]
+const FETCH_AHEAD: usize = 8;
+
+impl Ahead {
+    /// Nothing worked out.
+    #[cfg(not(feature = "prefetch"))]
+    const NONE: Self = Self(usize::MAX, 0, 0);
+    #[cfg(feature = "prefetch")]
+    const NONE: Self = Self {
+        pos: usize::MAX,
+        hashes: [0; FETCH_AHEAD],
+    };
 }
 
 /// After a match longer than this, only the positions at its start and end go into the rows.
@@ -323,7 +352,7 @@ impl<const MLS: u32, const ROW_LOG: u32> Row<MLS, ROW_LOG> {
             hash_bits: p.hash_log - ROW_LOG,
             window: 1 << p.window_log,
             next_to_update: 0,
-            ahead: (usize::MAX, 0, 0),
+            ahead: Ahead::NONE,
         }
     }
 
@@ -346,9 +375,9 @@ impl<const MLS: u32, const ROW_LOG: u32> Row<MLS, ROW_LOG> {
         next
     }
 
-    #[inline]
-    fn insert(&mut self, src: &[u8], pos: usize) {
-        let (row, tag) = self.locate(src, pos);
+    /// Enters `pos` into its row, with its tag.
+    #[inline(always)]
+    fn insert(&mut self, pos: usize, (row, tag): (usize, u8)) {
         let slot = self.next_slot(row);
         self.tags[row + slot] = tag;
         self.table[row + slot] = pos as u32 + 1;
@@ -358,15 +387,120 @@ impl<const MLS: u32, const ROW_LOG: u32> Row<MLS, ROW_LOG> {
     fn update(&mut self, src: &[u8], target: usize) {
         let mut pos = self.next_to_update;
         if target - pos > ROW_SKIP {
-            for p in pos..pos + ROW_SKIP_START {
-                self.insert(src, p);
-            }
+            self.insert_all(src, pos..pos + ROW_SKIP_START);
             pos = target - ROW_SKIP_END;
         }
-        for p in pos..target {
-            self.insert(src, p);
-        }
+        self.insert_all(src, pos..target);
         self.next_to_update = target;
+    }
+}
+
+#[cfg(not(feature = "prefetch"))]
+impl<const MLS: u32, const ROW_LOG: u32> Row<MLS, ROW_LOG> {
+    /// Enters every position in `range`.
+    #[inline(always)]
+    fn insert_all(&mut self, src: &[u8], range: Range<usize>) {
+        for pos in range {
+            self.insert(pos, self.locate(src, pos));
+        }
+    }
+
+    /// The row and tag of `ip`, which is being searched; `next` says `ip + 1` is likely to be
+    /// next.
+    #[inline(always)]
+    fn locate_searched(
+        &mut self,
+        src: &[u8],
+        ip: usize,
+        _skipping: bool,
+        next: bool,
+    ) -> (usize, u8) {
+        let found = if self.ahead.0 == ip {
+            (self.ahead.1, self.ahead.2)
+        } else {
+            self.locate(src, ip)
+        };
+        // If the next position is searched next, read its row now, so that its loads from
+        // memory overlap this search. (A real prefetch needs unsafe code: the `prefetch`
+        // feature.)
+        if next && ip + 9 <= src.len() {
+            let (next, next_tag) = self.locate(src, ip + 1);
+            std::hint::black_box(u32::from(self.tags[next]) ^ self.table[next]);
+            self.ahead = Ahead(ip + 1, next, next_tag);
+        }
+        found
+    }
+}
+
+/// With rows fetched from memory [`FETCH_AHEAD`] positions before they are used, as the
+/// reference does. The tables of the higher levels are larger than the cache, or than one
+/// thread's part of it, and waiting for each row in turn takes up to half of the time.
+#[cfg(feature = "prefetch")]
+impl<const MLS: u32, const ROW_LOG: u32> Row<MLS, ROW_LOG> {
+    /// The hash of `pos`, whose row is now being fetched.
+    #[inline(always)]
+    fn fetch(&self, src: &[u8], pos: usize) -> u32 {
+        let h = hash::<MLS>(src, pos, self.hash_bits + 8);
+        let row = (h >> 8) << ROW_LOG;
+        prefetch(&self.tags, row);
+        prefetch(&self.table, row);
+        if ROW_LOG > 4 {
+            prefetch(&self.table, row + 16);
+        }
+        h as u32
+    }
+
+    /// Makes `ahead` start at `pos`.
+    #[cold]
+    #[inline(never)]
+    fn fetch_from(&mut self, src: &[u8], pos: usize) {
+        for p in pos..pos + FETCH_AHEAD {
+            self.ahead.hashes[p % FETCH_AHEAD] = self.fetch(src, p);
+        }
+        self.ahead.pos = pos;
+    }
+
+    /// [`Row::locate`] for positions one after another: fetches the row of the one
+    /// [`FETCH_AHEAD`] on, and has the hash of this one from when that was done for it.
+    #[inline(always)]
+    fn locate_next(&mut self, src: &[u8], pos: usize) -> (usize, u8) {
+        // Hashing reads 8 bytes.
+        if pos + FETCH_AHEAD + 8 > src.len() {
+            return self.locate(src, pos);
+        }
+        if self.ahead.pos != pos {
+            self.fetch_from(src, pos);
+        }
+        let new = self.fetch(src, pos + FETCH_AHEAD);
+        let h = std::mem::replace(&mut self.ahead.hashes[pos % FETCH_AHEAD], new) as usize;
+        self.ahead.pos = pos + 1;
+        ((h >> 8) << ROW_LOG, h as u8)
+    }
+
+    /// Enters every position in `range`.
+    #[inline(always)]
+    fn insert_all(&mut self, src: &[u8], range: Range<usize>) {
+        for pos in range {
+            let found = self.locate_next(src, pos);
+            self.insert(pos, found);
+        }
+    }
+
+    /// The row and tag of `ip`, which is being searched. When `skipping`, the positions after
+    /// it aren't likely to be used.
+    #[inline(always)]
+    fn locate_searched(
+        &mut self,
+        src: &[u8],
+        ip: usize,
+        skipping: bool,
+        _next: bool,
+    ) -> (usize, u8) {
+        if skipping {
+            self.locate(src, ip)
+        } else {
+            self.locate_next(src, ip)
+        }
     }
 }
 
@@ -421,7 +555,7 @@ impl<const MLS: u32, const ROW_LOG: u32> Search for Row<MLS, ROW_LOG> {
         self.table.fill(0);
         self.tags.fill(0);
         self.next_to_update = 0;
-        self.ahead.0 = usize::MAX;
+        self.ahead = Ahead::NONE;
     }
 
     fn longest(
@@ -439,18 +573,7 @@ impl<const MLS: u32, const ROW_LOG: u32> Search for Row<MLS, ROW_LOG> {
             self.update(src, ip);
         }
         let low = (ip + 1).saturating_sub(self.window).max(1);
-        let (row, tag) = if self.ahead.0 == ip {
-            (self.ahead.1, self.ahead.2)
-        } else {
-            self.locate(src, ip)
-        };
-        // If the next position is searched next, read its row now, so that its loads from
-        // memory overlap this search. (A real prefetch would need unsafe code.)
-        if next && ip + 9 <= src.len() {
-            let (next, next_tag) = self.locate(src, ip + 1);
-            std::hint::black_box(u32::from(self.tags[next]) ^ self.table[next]);
-            self.ahead = (ip + 1, next, next_tag);
-        }
+        let (row, tag) = self.locate_searched(src, ip, skipping, next);
         let (entries, mask) = (Self::ENTRIES, Self::MASK);
         // Sliced once, so an entry picked by a masked slot needs no check.
         let (tags, positions) = (
@@ -494,9 +617,7 @@ impl<const MLS: u32, const ROW_LOG: u32> Search for Row<MLS, ROW_LOG> {
             found = best.found;
         }
         // The current position goes in now, saving the next update a step.
-        let slot = self.next_slot(row);
-        self.tags[row + slot] = tag;
-        self.table[row + slot] = ip as u32 + 1;
+        self.insert(ip, (row, tag));
         self.next_to_update = ip + 1;
         found
     }
@@ -504,7 +625,7 @@ impl<const MLS: u32, const ROW_LOG: u32> Search for Row<MLS, ROW_LOG> {
     fn begin_block(&mut self, start: usize) {
         self.next_to_update = self.next_to_update.max(start.saturating_sub(self.window));
         // The input may have moved since the last block.
-        self.ahead.0 = usize::MAX;
+        self.ahead = Ahead::NONE;
     }
 }
 
@@ -644,6 +765,47 @@ mod tests {
             }
         }
         assert_eq!(Beat::Len(9).len_at(1 << 20), 9);
+    }
+
+    #[test]
+    fn every_position_gets_into_its_own_row() {
+        let params = Params {
+            hash_log: 12,
+            ..Params::for_level(9, None)
+        };
+        let text = |seed: u32| -> Vec<u8> {
+            (0..30_000u32)
+                .map(|i| ((i * i / 7 + seed) % 61) as u8)
+                .collect()
+        };
+        let (mut rows, mut plain) = (Row::<5, 4>::new(&params), Row::<5, 4>::new(&params));
+        let mut enter = |src: &[u8], range: Range<usize>| {
+            for pos in range {
+                plain.insert(pos, plain.locate(src, pos));
+            }
+        };
+        let steps = [1, 1, 1, 2, 3, 1, 7, 8, 9, 40, 1, 384, 385, 1, 386, 700, 5];
+        let (mut entered, mut ip) = (0, 1);
+        // The second time with other data from there on, as when the input has moved.
+        for (src, until) in [(text(0), 15_000), (text(5), 30_000 - 8)] {
+            rows.begin_block(ip);
+            for step in steps.iter().cycle() {
+                if ip >= until {
+                    break;
+                }
+                let _ = rows.longest(&src, ip, src.len(), false, *step == 1, Beat::Len(0));
+                if ip - entered > ROW_SKIP {
+                    enter(&src, entered..entered + ROW_SKIP_START);
+                    enter(&src, ip - ROW_SKIP_END..ip + 1);
+                } else {
+                    enter(&src, entered..ip + 1);
+                }
+                entered = ip + 1;
+                ip += step;
+            }
+        }
+        assert_eq!(rows.tags, plain.tags);
+        assert_eq!(rows.table, plain.table);
     }
 
     #[test]

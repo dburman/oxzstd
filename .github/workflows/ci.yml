@@ -30,6 +30,8 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --release --locked
+      - run: cargo clippy --all-targets --locked --features prefetch -- -D warnings
+      - run: cargo test --release --locked --features prefetch
       - run: cargo bench --locked --no-run
       - run: scripts/check-policy.sh
 
@@ -43,6 +45,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y zstd
       - run: rustup toolchain install 1.95 --profile minimal
       - run: cargo +1.95 test --release --locked
+      - run: cargo +1.95 test --release --locked --features prefetch
 
   supply-chain:
     runs-on: ubuntu-24.04

@@ -1,7 +1,7 @@
 # oxzstd implementation plan
 
 oxzstd is a Zstandard (RFC 8878) compressor and decompressor in safe Rust: `unsafe` is
-forbidden, there are no dependencies, and no C is built or linked. The C `zstd` command-line
+forbidden (with one exception, off by default: see rule 1), there are no dependencies, and no C is built or linked. The C `zstd` command-line
 tool is used only from outside, as a reference: tests check that it decodes everything
 oxzstd writes (and that oxzstd decodes everything it writes), and benchmarks compare ratio
 and speed level by level.
@@ -13,8 +13,10 @@ how much.
 
 ## Rules for every work order
 
-1. **No `unsafe`, no dependencies, no C.** `Cargo.toml` forbids `unsafe_code`; `deny.toml`
-   allows no crates; `scripts/check-policy.sh` checks both.
+1. **No `unsafe`, no dependencies, no C.** `src/lib.rs` forbids `unsafe_code`; `deny.toml`
+   allows no crates; `scripts/check-policy.sh` checks both. The only exception is the
+   `prefetch` feature, off by default: one instruction per architecture, in
+   `src/encode/prefetch.rs`. It goes once `core::hint::prefetch_read` is stable.
 2. **Tests in the same change,** for the success path and every failure path. Malformed input
    must give an error, never a panic: `tests/damage.rs` enforces it.
 3. **Interoperability:** anything oxzstd compresses must decompress with `zstd -d`, and
@@ -22,7 +24,8 @@ how much.
    frames, skippable frames) must decompress with oxzstd. `tests/interop.rs` runs both ways.
 4. **Mutation check** on new logic: break it on purpose and see a test fail.
 5. **Gate:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-   `cargo test`, `scripts/check-policy.sh`, `cargo deny check`.
+   `cargo test`, both of these again with `--features prefetch`, `scripts/check-policy.sh`,
+   `cargo deny check`.
 
 ## Milestones
 

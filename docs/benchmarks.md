@@ -332,6 +332,35 @@ What differs from Apple silicon:
   slower, so there a pattern under 16 bytes is laid out a byte at a time (`copy_match` in
   `src/decode.rs`).
 
+## The `prefetch` feature
+
+The [feature](../README.md#the-prefetch-feature) is off by default, and off in all the tables
+above. It makes the same output, and is for levels 7 to 12 on large inputs with several
+compressors at work at once. Measured with the code after 0.1.6 on an M4 Mac (4 fast cores
+with 16 MB of cache between them, 6 slower ones with 4 MB) with Rust 1.100.1: each thread has
+its own `Compressor`, and takes the next 8 MiB piece of a 92 MB file in memory, over and over.
+Each speed, in MB/s for all the threads together, is the median of three rounds, which took
+the builds in turn. The reference is the library of `zstd` 1.6.0, used the same way.
+
+| Input | Level | Threads | oxzstd | with `prefetch` | Gain | `zstd` |
+|---|---:|---:|---:|---:|---:|---:|
+| source code | 9 | 1 | 201 | 196 | -2% | 176 |
+| source code | 9 | 4 | 539 | 619 | +15% | 589 |
+| source code | 9 | 8 | 615 | 785 | +28% | 782 |
+| source code | 7 | 8 | 889 | 1060 | +19% | |
+| source code | 12 | 8 | 340 | 377 | +11% | |
+| programs | 9 | 1 | 136 | 134 | -1% | 135 |
+| programs | 9 | 4 | 271 | 337 | +24% | 388 |
+| programs | 9 | 8 | 290 | 426 | +47% | 470 |
+| programs | 7 | 8 | 434 | 620 | +43% | |
+| programs | 12 | 8 | 189 | 214 | +13% | |
+
+Without it, more threads gain less and less at these levels: the number of instructions stays
+the same, but the cores wait for memory (on the programs at level 9, 4.3 instructions per
+cycle with one thread, and 1.6 on the fast cores with 8). Each compressor has 10 MB of tables
+at level 9, so a few of them fill the cache. An ordinary read ahead of time in place of the
+prefetch didn't help. x86-64 hasn't been measured.
+
 ## What the numbers show
 
 - Every strategy is the reference's own, and makes much the same choices: on these inputs the

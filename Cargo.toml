@@ -30,8 +30,16 @@ include = [
 
 [dev-dependencies]
 
+[features]
+default = []
+# Asks the processor for memory ahead of its use in the searches of levels 7 to 12, with one
+# instruction that needs `unsafe`. Faster where the tables don't fit in the cache, most of all
+# with several compressors at once. The output is the same.
+prefetch = []
+
 [lints.rust]
-unsafe_code = "forbid"
+# src/lib.rs forbids it, unless the `prefetch` feature is on.
+unsafe_code = "deny"
 missing_docs = "warn"
 unreachable_pub = "warn"
 unused_qualifications = "warn"

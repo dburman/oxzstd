@@ -23,8 +23,9 @@ C library. oxzstd is a complete implementation of its own instead:
 - **Close in speed:** compression runs at 70 to 130% of the reference's speed at most levels,
   decompression at 70 to 100% on Apple silicon and 67 to 75% on x86-64, where the reference
   decodes with hand-written assembly; see [`docs/benchmarks.md`](docs/benchmarks.md).
-- **No `unsafe`:** the crate forbids it, and CI checks that nothing re-allows it. Malformed
-  input gives an error, never a panic.
+- **No `unsafe`:** the crate forbids it, and CI checks that nothing re-allows it. The one
+  exception is the `prefetch` feature, which is off unless you [turn it on](#the-prefetch-feature).
+  Malformed input gives an error, never a panic.
 - **No dependencies and no C:** no C compiler or `cmake` in the build, nothing to
   cross-compile but Rust, and nothing else to audit.
 
@@ -91,6 +92,27 @@ assert_eq!(oxzstd::decompress(&out).unwrap(), b"hello world");
 Frames carry a checksum of their content by default, as the reference's do;
 `Options::checksum(false)` leaves it out for transports that check the data already.
 
+### The `prefetch` feature
+
+```toml
+[dependencies]
+oxzstd = { version = "0.1", features = ["prefetch"] }
+```
+
+In versions after 0.1.6, and off by default. On large inputs, levels 7 to 12 search tables
+of 5 MB (level 7) to 40 MB (level 12), and with several compressors at work at once each
+gets only part of the cache. With this feature, the search asks the processor for each part
+of the tables a little before it needs it, as the reference does. That takes one instruction
+(`prefetcht0` on x86-64, `prfm` on aarch64; nothing changes on other processors), and stable
+Rust has no safe way to give it yet, so this is the crate's only `unsafe` code, all of it in
+[`src/encode/prefetch.rs`](src/encode/prefetch.rs). It reads and writes no data, and the
+output is the same.
+
+It's for compressing large inputs on several threads; [`docs/benchmarks.md`](docs/benchmarks.md#the-prefetch-feature)
+has the numbers. On one thread it makes little difference. Once stable Rust has a safe
+prefetch ([rust-lang/rust#146941](https://github.com/rust-lang/rust/issues/146941)), every
+build can have it, and the feature will do nothing.
+
 **Not supported yet:** dictionaries (frames that need one are refused with
 `Error::Unsupported`), `std::io::Read` and `Write` adapters, and multithreaded compression.
 The [plan](docs/plan/README.md) has the details.
@@ -101,6 +123,8 @@ The [plan](docs/plan/README.md) has the details.
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test --release          # needs the reference `zstd` tool installed
+cargo clippy --all-targets --features prefetch -- -D warnings
+cargo test --release --features prefetch
 scripts/check-policy.sh
 cargo deny check
 ```

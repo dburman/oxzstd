@@ -3,13 +3,20 @@
 //! No `unsafe`, no dependencies and no C. Frames written by this crate decompress with the
 //! reference `zstd` tool, and frames written by it decompress here.
 //!
+//! The `prefetch` feature, off by default, makes levels 7 to 12 faster where their tables
+//! don't fit in the cache, most of all with several compressors at once. It uses `unsafe` for
+//! one processor instruction. The output is the same.
+//!
 //! ```
 //! let data = b"hello hello hello hello";
 //! let frame = oxzstd::compress(data, 3);
 //! assert_eq!(oxzstd::decompress(&frame).unwrap(), data);
 //! ```
 
-#![forbid(unsafe_code)]
+// No unsafe code at all, unless the `prefetch` feature is on, and then only in
+// `encode::prefetch`.
+#![cfg_attr(not(feature = "prefetch"), forbid(unsafe_code))]
+#![cfg_attr(feature = "prefetch", deny(unsafe_code))]
 
 mod bits;
 mod bitwriter;

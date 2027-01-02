@@ -9,6 +9,8 @@ mod lazy;
 mod matcher;
 mod opt;
 pub(crate) mod params;
+#[cfg(feature = "prefetch")]
+mod prefetch;
 mod seq;
 
 use block::Entropy;
