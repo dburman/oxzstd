@@ -33,7 +33,7 @@ build() {
     local src="$dir/src-$1"
     mkdir "$src"
     if [ $# -gt 1 ]; then
-        git archive "$2" | tar x -C "$src"
+        git archive "$2" | tar xf - -C "$src"
     else
         cp -R Cargo.toml Cargo.lock src examples benches tests "$src"
     fi
@@ -57,7 +57,7 @@ build() {
 
 build old "${revs[0]}" &
 old=$!
-build new "${revs[@]:1}"
+build new ${revs[1]+"${revs[1]}"}
 wait "$old"
 
 pin=()
@@ -78,8 +78,10 @@ awk -F '\t' '
         printf "%-9s %10s %10s %8s  %s\n", "size", "old ms", "new ms", "time", "output"
         for (i = 1; i <= n; i++) {
             k = order[i]; o = best["old", k]; w = best["new", k]
-            same = hash["old", k] == hash["new", k] ? "the same" :
-                sprintf("%+.2f%% bytes", (size["new", k] / size["old", k] - 1) * 100)
+            # One statement each: the awk on macOS takes no line break after "?" or ":".
+            same = "the same"
+            if (hash["old", k] != hash["new", k])
+                same = sprintf("%+.2f%% bytes", (size["new", k] / size["old", k] - 1) * 100)
             printf "%-9s %10.2f %10.2f %+7.1f%%  %s\n", k, o / 1e6, w / 1e6, (w / o - 1) * 100, same
         }
     }' "$dir/times"
