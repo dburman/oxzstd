@@ -29,14 +29,14 @@ C library. oxzstd is a complete implementation of its own instead:
 - **No dependencies and no C:** no C compiler or `cmake` in the build, nothing to
   cross-compile but Rust, and nothing else to audit.
 
-**Status:** 0.1. The format support and compression are complete (except dictionaries); the
+**Status:** 0.2. The format support and compression are complete (except dictionaries); the
 API may still change between 0.x releases. Needs Rust 1.95 or later.
 
 ## Use
 
 ```toml
 [dependencies]
-oxzstd = "0.1"
+oxzstd = "0.2"
 ```
 
 Compress and decompress in one call:
@@ -96,10 +96,10 @@ Frames carry a checksum of their content by default, as the reference's do;
 
 ```toml
 [dependencies]
-oxzstd = { version = "0.1", features = ["prefetch"] }
+oxzstd = { version = "0.2", features = ["prefetch"] }
 ```
 
-In versions after 0.1.6, and off by default. On large inputs, levels 7 to 12 search tables
+From 0.2.0, and off by default. On large inputs, levels 7 to 12 search tables
 of 5 MB (level 7) to 40 MB (level 12), and with several compressors at work at once each
 gets only part of the cache. With this feature, the search asks the processor for each part
 of the tables a little before it needs it, as the reference does. That takes one instruction

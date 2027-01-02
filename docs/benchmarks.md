@@ -16,7 +16,9 @@ at level 4 on most inputs of 64 KB and more, and 2 to 3% at level 1 on inputs of
 7 and 8 to 11% at level 6, and 1 to 5% fewer to decompress level 9 data, the most on small
 inputs. 0.1.6 makes the same output too. On web files through one reused `StreamCompressor`
 without a checksum (same machine and padding), it takes 10 to 16% fewer cycles at level 1 on
-files of 1 to 4 KB, 7 to 10% on 4 to 16 KB and 4 to 6% on larger ones.
+files of 1 to 4 KB, 7 to 10% on 4 to 16 KB and 4 to 6% on larger ones. 0.2.0 makes the same
+output; it adds [the `prefetch` feature](#the-prefetch-feature), and without it levels 7 and 9
+run within 1.5% of 0.1.6 on the x86-64 machine.
 
 **Inputs:** `words` is the system word list (`/usr/share/dict/words`); the rest come from
 the test corpus (`tests/common/mod.rs`), generated from fixed seeds: `text-2m` is
@@ -336,7 +338,7 @@ What differs from Apple silicon:
 
 The [feature](../README.md#the-prefetch-feature) is off by default, and off in all the tables
 above. It makes the same output, and is for levels 7 to 12 on large inputs with several
-compressors at work at once. Measured with the code after 0.1.6 on an M4 Mac (4 fast cores
+compressors at work at once. Measured at 0.2.0 on an M4 Mac (4 fast cores
 with 16 MB of cache between them, 6 slower ones with 4 MB) with Rust 1.100.1: each thread has
 its own `Compressor`, and takes the next 8 MiB piece of a 92 MB file in memory, over and over.
 Each speed, in MB/s for all the threads together, is the median of three rounds, which took
